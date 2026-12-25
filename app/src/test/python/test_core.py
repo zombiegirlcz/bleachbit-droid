@@ -987,6 +987,24 @@ def test_nonroot_with_all_files_access_actually_deletes_in_shared_storage(shared
     assert not list((shared_tree / "sd" / "Android" / "data" / "com.x" / "cache").iterdir())
 
 
+def test_storage_visible_under_two_names_is_counted_once(shared_tree: Path):
+    """The root tier sees /sdcard and also /data/media/0, which is behind it.
+
+    Regression: every shared file was listed under both names, so a clean
+    reported twice the space it had really freed.
+    """
+    (shared_tree / "media").symlink_to(shared_tree / "sd")
+    payload = json.loads(
+        _nonroot_payload(shared_tree, True, ["thumbnails", "external_app_cache"])
+    )
+    payload["android_media"] = str(shared_tree / "media")
+
+    assert json.loads(api.scan(json.dumps(payload)))["total_bytes"] == 64 + 128
+    report = json.loads(api.apply_clean(json.dumps(payload)))
+    assert (report["deleted"], report["failed"]) == (2, 0)
+    assert report["freed_bytes"] == 64 + 128
+
+
 # ---------------------------------------------------------------------------
 # empty files are still files
 # ---------------------------------------------------------------------------

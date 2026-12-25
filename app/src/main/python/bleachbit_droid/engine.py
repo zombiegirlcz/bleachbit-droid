@@ -80,11 +80,6 @@ def expand_pattern(pattern: str, roots: dict[str, str]) -> str:
     return re.sub(r"/{2,}", "/", expanded)
 
 
-def _glob(backend: PrivilegeBackend, pattern: str) -> list[str]:
-    """Match ``pattern`` in the backend's namespace, not this process's."""
-    return backend.expand(pattern)
-
-
 def _iter_leaves(backend: PrivilegeBackend, path: str) -> list[str]:
     """Return deletable leaves under ``path`` (never the root dir itself)."""
     return backend.leaves(path)
@@ -199,6 +194,21 @@ def scan(
 ) -> ScanReport:
     report = ScanReport(backend=backend.name)
     seen: set[str] = set()
+    sdcard, media = roots.get("sdcard"), roots.get("android_media")
+
+    def is_new(path: str) -> bool:
+        """Remember a file; false when it has been listed already.
+
+        /sdcard is a view of /data/media/0 and the root tier can enter both, so
+        every shared file came up twice and the clean claimed to have freed
+        twice what it did.
+        """
+        if sdcard and media and path.startswith(f"{sdcard}/"):
+            path = media + path[len(sdcard):]
+        if path in seen:
+            return False
+        seen.add(path)
+        return True
 
     def emit(kind: str, **fields: Any) -> None:
         """Report progress; a failing callback must never abort a scan."""
@@ -255,9 +265,8 @@ def scan(
                     record_unlisted(spec.name, pattern, exc)
                     continue
                 for db in databases:
-                    if db.path in seen:
+                    if not is_new(db.path):
                         continue
-                    seen.add(db.path)
                     if db.blocked:
                         report.log.append(
                             LogRecord(
@@ -384,14 +393,13 @@ def scan(
                 sized = [(leaf, size) for leaf, size in sized if leaf.count("/") == depth]
 
             for leaf, size in sized:
-                if leaf in seen:
+                if not is_new(leaf):
                     continue
                 # Zero-length files used to be dropped here, which meant they
                 # were scanned, reported and then never removed: a clean left
                 # them behind forever. `list_sized()` only ever yields files
                 # (never the glob root, never a directory), so an empty entry
                 # is a real file that belongs to the cleaner.
-                seen.add(leaf)
                 report.entries.append(
                     Entry(
                         cleaner=spec.name,

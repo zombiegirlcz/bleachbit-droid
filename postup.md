@@ -206,7 +206,7 @@ cd app && python3 -m pytest src/test/python -q
 Soubory: `test_core.py`, `test_enumeration.py`, `test_progress.py`,
 `test_staging_tmp.py`, `test_sqlite.py` (skutečné databáze, ne samá `x`).
 
-**Aktuální stav: 187 passed, 1 skipped** (Python) + JVM testy `ShellSessionTest`
+**Aktuální stav: 188 passed, 1 skipped** (Python) + JVM testy `ShellSessionTest`
 (`gradle :app:testDebugUnitTest`, běží v CI — lokálně gradle nejde).
 
 Pokrývají mimo jiné:
@@ -289,6 +289,7 @@ i změny, které je dělají bezpečnými.
 | čištění cache násilně zastavilo všech 408 aplikací | žádný `am force-stop` | `test_clearing_a_cache_never_stops_the_app` |
 | `system_cache_dir` by smazal pravidla Magisku | čistič zrušen, `/cache` v `FORBIDDEN_ROOTS` | `test_cleaner_never_targets_live_state` |
 | `staging_tmp` by vyprázdnil podadresáře se zálohami (3 GB), popis sliboval „adresáře zůstanou“ | jen volné soubory; engine začal číst `Target.recursive` | `test_a_flat_target_leaves_subdirectories_alone` |
+| root tier hlásil u sdíleného úložiště dvojnásobek, protože stejný soubor viděl přes `/sdcard` i přes `/data/media/0` | `scan()` pozná obě cesty jako jeden soubor | `test_storage_visible_under_two_names_is_counted_once`; na zařízení 1 240 → 620 položek |
 | `profile_snapshots` ve výchozím výběru spolu s `dalvik_cache` | `high`, pravdivý popis | `test_compilation_profiles_are_opt_in` |
 
 **Třídy z Kotlinu spuštěné na zařízení bez APK** (`app_process`, umask 077 jako
