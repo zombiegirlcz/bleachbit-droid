@@ -49,8 +49,8 @@ Slouží k ladění stejných code paths bez instalace APK.
 | backend | capabilities | packages | sqlite (VACUUM) |
 |---|---|---|---|
 | `nonroot` | app_data, **shared_storage jen s all-files** | ne | app_data, shared_storage |
-| `adb` | + other_app_data | ano | app_data, shared_storage |
-| `root` | vše | ano | app_data, shared_storage |
+| `adb` | + other_app_data | ano | app_data, shared_storage (jen s all-files) |
+| `root` | vše | ano | totéž + **other_app_data pod uid vlastníka** |
 
 Cleaner se spustí jen když `requires` je podmnožinou `backend.capabilities`;
 u `kind=package` navíc `backend.supports_packages`, u `kind=sqlite`
@@ -62,24 +62,42 @@ enumerace guardem neprochází, takže scan `/sdcard` našel a každé mazání 
 spadlo na „outside allowed roots“. `shared_storage` se teď odvozuje od
 předaných rootů (`all_files` v payloadu).
 
-**VACUUM jde jen tam, kde `sqlite3` může běžet pod uid vlastníka souboru.**
-Vestavěný `sqlite3` leží v našem `filesDir` (0700) a zařízení žádný systémový
-`sqlite3` nemá (ověřeno: nic v `/system/bin`, `/system/xbin`, runtime apex).
-Takže ani root tier nemůže vakuovat databázi cizí appky jako ta appka — a jako
-root by nechal root-owned journal v jejích datech (§6/2). Proto se
-`other_databases` vůbec nenabízí (`missing: sqlite3_as_owner`).
+**Databázi smí přepsat jen uid, které ji vlastní.** Root by nechal root-owned
+žurnál v cizích datech (§6/2). Na root tieru proto `sqlite3` běží jako vlastník:
+
+```
+su <uid> -c 'ELF_ROOTFS=/proc/self/fd/0 SQLITE_TMPDIR=<adresář db>
+  runcon <doména>:<úroveň db> timeout … <loader> --ownall
+  /proc/self/fd/0/usr/bin/sqlite3 <db> <příkaz>' < <filesDir>/rootfs
+```
+
+- Rootfs leží v našem `filesDir` (0700), cizí uid se tam po cestě nedostane.
+  Root adresář otevře a **půjčí ho jako stdin**; adresáře uvnitř jsou 0755.
+- `runcon` doplní MLS kategorie aplikace. Samotné `su <uid>` je vynechá
+  (naměřeno `app_data_file:s0` místo `…:s0:c60,c257,…`) a žurnál, který by
+  zůstal po vybití baterie, by aplikaci zamkl vlastní databázi.
+- Vlastník **nesmí běžet** a nikdy ho kvůli tomu nezastavujeme.
+- Pojistky před `VACUUM` a důvody přeskočení: `mazani.md`.
+
+ADB tier cizí databáze nenabízí (`missing: sqlite3_as_owner`), sdílené jen
+s all-files: `sqlite3` tam běží pod uid naší aplikace, ne pod shellem.
 
 ---
 
 ## 4. Tři druhy cleanerů
 
-- **`kind=path`** — glob vzory, enumerace a mazání přes backend.
+- **`kind=path`** — glob vzory, enumerace a mazání přes backend. Adresář, který
+  vzoru odpovídá, přidá i všechno pod sebou; `Target(…, recursive=False)`
+  s `dir/*` znamená jen soubory přímo v `dir`.
 - **`kind=package`** — nemažeme soubory, ale voláme `pm clear --cache-only <pkg>`
-  (Android sám ví, co je cache). Volitelně předtím `am force-stop <pkg>`.
+  (Android sám ví, co je cache). **Aplikaci nikdy nezastavujeme** (§6/14).
   `unused_days=N` znamená, že seznam balíčků dodá Kotlin (`UsageStatsProvider`);
   bez seznamu se cleaner přeskočí (radši nic než mazat špatné appky).
   **Pozor:** root tier tuto cestu nepoužívá — viz §6.
-- **`kind=sqlite`** — `VACUUM` přes vestavěný glibc `sqlite3`.
+- **`kind=sqlite`** — `VACUUM` přes vestavěný glibc `sqlite3`. Co je databáze a kolik
+  se uvolní, říká hlavička souboru (volné stránky), ne přípona ani velikost.
+
+**Než přidáš čistič, přečti `mazani.md`** — co se smí mazat, jak, a co nikdy.
 
 ---
 
@@ -103,6 +121,10 @@ funguje (zákaz `execve` na app datech se sem nevztahuje).
 `GuestTool` (Kotlin) spouští nástroje s `ELF_ROOTFS`; streamy čte v daemon
 vláknech s timeoutem. `GuestSelfTest` projede všechny tři při startu →
 výsledek v logcatu.
+
+Loader je **1.0.2**. Nová verze: artefakt `elf_loader_ndk` z CI projektu
+`elf_loader` (dynamický bionic) přepsat jako `libelf_loader.so`. Při změně
+`assets/rootfs` nebo práv v něm zvednout `RootfsInstaller.VERSION`.
 
 **Ověřeno na zařízení (APK, app uid 10316):**
 - `shred` 9.7 — overwrite → rename chain → removed
@@ -141,6 +163,15 @@ výsledek v logcatu.
 12. **`ShellSession.close()` musí být vratné.** Latch `closed`, který se nikdy
     nevynuloval, znamenal, že první timeout / mrtvý Shizuku binder / odmítnutý
     Magisk prompt zabil celý tier do restartu appky.
+13. **Jedna vadná položka nesmí ukončit čištění.** `apply()` chytá u balíčků
+    a databází každou výjimku a zapíše ji jako `failed`. Dřív `TypeError`
+    z mostu do Kotlinu shodil celý běh u první databáze, takže čističe
+    zařazené za ní na zařízení nikdy neběžely a jejich chyby nikdo neviděl.
+14. **Nikdy `am force-stop`.** Zastavená aplikace nedostane budíky ani zprávy,
+    dokud ji někdo neotevře, a systém jí vypne přístupnost a vymění klávesnici.
+    Cache smí zmizet i pod běžící aplikací.
+15. **Přeskočeno není selhalo.** `BackendSkip` = položky se nesmíme dotknout
+    (běžící vlastník…), `BackendError` = něco se nepovedlo.
 
 ---
 
@@ -175,9 +206,11 @@ výsledek v logcatu.
 - **Objekt v JSON payloadu se serializuje na string.** `JSONObject.put("cb", obj)`
   → `"cz.zombie.bleachbitdroid.ProgressSink@1a2b3c"`. Objekty (callbacky,
   runnery) se předávají jako další argument `callAttr`.
-- **Chaquopy proxy je `callable()`**, ale zavolání nezasáhne `onEvent(String)`
-  — vyhodí výjimku. Proto `_as_callback()` hledá **nejdřív `onEvent`** a
-  `__call__` je jen fallback pro obyčejné Python callably (testy).
+- **Každá Chaquopy proxy je `callable()`**, bez ohledu na třídu. Zavolat ji jde
+  ale jen u třídy s právě jedním funkčním rozhraním (`ShellRunner`); jinak
+  `TypeError: … implements no functional interfaces`. `callable()` tedy nic
+  neříká: Kotlin objekty volej **vždy metodou** (`onEvent`, `run`). Atrapa
+  v testech musí mít `__call__`, které vyhodí `TypeError`, jinak chybu neukáže.
 - **`supports_sqlite` je property odvozená z toho, zda byl runner injectnut.**
   Runner se musí registrovat **před prvním `reload()`**, jinak UI nabídne
   databázové cleanery jako „chybí: sqlite3“, i když tool funguje.
@@ -193,8 +226,11 @@ výsledek v logcatu.
 
 - **Vždy nejdřív build, pak deploy.** „Hotovo“ bez buildu je lež.
 - **Před commitem vždy pustit testy** (`cd app && python3 -m pytest src/test/python -q`).
-- Build běží **jen v CI** (GitHub Actions) — lokálně to nejde (aapt2 je
-  x86-64 only, chybí Java truststore).
+- Build běží **jen v CI** (GitHub Actions) — lokálně na něj není paměť. Typové
+  chyby v Kotlinu ale jde chytit předem: `kotlinc` změněných souborů proti
+  `/opt/android-sdk/platforms/android-36/android.jar` + atrapa tří tříd Chaquopy.
+  Spustit je na zařízení bez APK: `d8 --min-api 33` jen na naše třídy a pak
+  `CLASSPATH=classes.dex:<base.apk> app_process / <Main>` (Kotlin stdlib je v APK).
 - Nasazení: APK do `/sdcard/Download/` (proot ho tam vidí), pak
   `nh adb install /sdcard/Download/x.apk`. **`nh adb push` nefunguje** —
   `nh adb` je server pod uid 2000 a cesty z prootu nevidí.
@@ -202,6 +238,8 @@ výsledek v logcatu.
 - **Root tier se dá ověřit z prootu**: `--runner ashell` (`ashell -c 'su -c …'`).
   `su` v prootu nefunguje (magisk daemon nedostupný), `ashell -c` běží mimo
   proot pod uid appky a `su -c` tam dá `uid=0 … u:r:magisk:s0`.
+  Databáze: `--loader` a `--rootfs` jsou cesty na zařízení, `--android-data`
+  nasměruj na vlastní strom ve `files/` naší appky, nikdy na cizí data.
 - JVM testy (`ShellSession` protokol) jen v CI: `gradle :app:testDebugUnitTest`.
 - Testy mazání **nikdy** na reálných systémových datech — fixture stromy
   v `tmp_path`, `FakeShell` pro shell backendy.
@@ -262,7 +300,10 @@ Fallback na `grep`/`git` jen když basemind nefunguje nebo je obsah mimo index
   (`git log`, `cat` souboru).
 - ❌ Neobcházet `PrivilegeBackend` přímým voláním `os.remove`.
 - ❌ Nepřidávat cleaner bez definovaného `requires` a `risk`.
-- ❌ Nemazat „protože to je cache“ — ověřit, že to cache opravdu je a že patří nám.
+- ❌ Nemazat „protože to je cache“ — ověřit, že to cache opravdu je a že patří nám
+  (`/cache`, `resource-cache` a `apexdata/…/dalvik-cache` cache nejsou).
+- ❌ Neslibovat v popisu čističe víc nebo méně, než dělá („adresáře zůstanou“
+  neznamenalo, že zůstane jejich obsah).
 - ❌ Neměnit ownership (žádný `chown` na cizí data).
 - ❌ Nedávat objekt do JSON payloadu pro Chaquopy.
 - ❌ Nenabízet cleaner, který na daném tieru nemůže uspět — vypnout ho

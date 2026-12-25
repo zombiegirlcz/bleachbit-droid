@@ -14,8 +14,9 @@ Teze: čím vyšší oprávnění, tím hlubší čistka (capability gating).
 - Python core přes **Chaquopy 17.1.0**, Python 3.13 — `app/src/main/python/bleachbit_droid/`
 - Gradle 8.14.3, AGP 8.13.2, Kotlin 2.2.21, JDK 21, **compileSdk 36**, minSdk 26
 - Shizuku API 13.1.5 (`dev.rikka.shizuku:api`, `:provider`)
-- Build běží na GitHub Actions (`.github/workflows/build.yml`) — lokální build na zařízení
-  je problematický (aapt2 z Google je x86-64 only, chybí Java truststore)
+- Build běží na GitHub Actions (`.github/workflows/build.yml`) — na zařízení na něj
+  není paměť; změněný Kotlin jde aspoň zkompilovat `kotlinc` proti `android.jar`
+- Co se smí mazat, jak a co nikdy: **`mazani.md`**
 
 ## Struktura Python core
 
@@ -52,8 +53,8 @@ Pro VACUUM: `--loader` + `--rootfs` (vestavěný toolchain), `--sqlite3` (systé
 | backend | capabilities | `supports_packages` | VACUUM (`vacuum_capabilities`) |
 |---|---|---|---|
 | `nonroot` | app_data (+ shared_storage **jen s all-files**) | ne | app_data, shared_storage |
-| `adb` | + other_app_data | ano | app_data, shared_storage |
-| `root` | vše | ano | app_data, shared_storage |
+| `adb` | + other_app_data | ano | app_data (+ shared_storage jen s all-files) |
+| `root` | vše | ano | totéž + other_app_data pod uid vlastníka |
 
 Cleaner se spustí jen když `requires ⊆ backend.capabilities`
 (a u `kind=package` navíc `supports_packages`, u `kind=sqlite`
@@ -67,10 +68,13 @@ Cleaner se spustí jen když `requires ⊆ backend.capabilities`
 
 - **`kind=path`** — glob vzory; enumerace a mazání přes backend
   (`expand`, `leaves`, `list_sized`, `is_dir`, `size`, `delete`, `measure`).
-- **`kind=package`** — `pm clear --cache-only <pkg>` (+ `am force-stop`).
+- **`kind=package`** — `pm clear --cache-only <pkg>`, aplikace běží dál.
   `unused_days=N` → seznam balíčků dodá `UsageStatsProvider`; bez seznamu skip.
   **Root tier tuto cestu nepoužívá** (viz níže).
-- **`kind=sqlite`** — `VACUUM` přes vestavěný glibc `sqlite3`.
+- **`kind=sqlite`** — `VACUUM` přes vestavěný glibc `sqlite3`. `list_databases()`
+  přečte 40 B hlavičky každého souboru nad 64 kB (jeden příkaz na 200 souborů)
+  a nabídne jen skutečné databáze, které mají co uvolnit; velikost položky je
+  počet volných stránek, ne velikost souboru.
 
 ### Enumerace cest patří backendu, ne enginu
 
@@ -91,7 +95,12 @@ cesty nevidí a scan by vždy hlásil 0 B. Backend odpovídá ve svém namespace
 | 12 glibc knihoven | `assets/rootfs/usr/lib/aarch64-linux-gnu/` | musí zůstat původní sonames (`libc.so.6`) |
 
 `GuestTool` spouští nástroje s `ELF_ROOTFS`; `GuestSelfTest` při startu ověří
-všechny tři → logcat. `VacuumRunner` dává Pythonu `VACUUM` callback.
+všechny tři → logcat. `VacuumRunner.run(path, statement)` provede jeden SQL příkaz
+pod uid naší appky; co se smí a co ne rozhoduje Python (`_SqliteMixin`).
+
+Loader **1.0.2** (z CI projektu `elf_loader`, sha256 `1c0ec64d…`), dřív 0.9.3.
+`RootfsInstaller.VERSION = 2`: adresáře rootfs jsou 0755, aby je šlo půjčit
+cizímu uid (`RootBackend._run_sql`, podrobně AGENTS.md §3).
 
 **Ověřeno na zařízení (APK, app uid 10316, 2026-10-26):**
 - `GuestSelfTest: shred rc=0 / sqlite rc=0 / find rc=0 / result=OK`
@@ -138,18 +147,22 @@ v `CleanerScreen` (monospace, auto-scroll na konec, max 200 řádků).
 | `app_cache` | path | app_data | low | — |
 | `thumbnails` | path | shared_storage | low | — |
 | `external_app_cache` | path | shared_storage | low | ~270 MB |
-| `shared_databases` | sqlite | shared_storage | low | — |
-| `other_app_cache` | package | other_app_data | medium | ~300 MB |
+| `shared_databases` | sqlite | shared_storage | low | 0 (bez `Android/data`, `Android/obb`) |
+| `other_app_cache` | package | other_app_data | medium | **~2 GB** |
 | `unused_app_cache` | package (30 dní) | other_app_data | low | — |
 | `own_databases` | sqlite | app_data | low | — |
-| `other_databases` | sqlite | other_app_data | medium | **nenabízí se** (viz níže) |
-| `logcat_dumps` | path | system | medium | ~10 MB |
-| `dalvik_cache` | path (`/data/dalvik-cache/{arm64,arm}`) | system | medium | **851 MB** |
-| `app_code_cache` | path (`*/code_cache`) | system | low | ~70 kB |
+| `other_databases` | sqlite | other_app_data | **high** | 2,7 MB (jen root, jen zavřené aplikace) |
+| `logcat_dumps` | path | system | medium | ~20 MB |
+| `dalvik_cache` | path (`/data/dalvik-cache/{arm64,arm}`) | system | medium | **400–850 MB** |
+| `app_code_cache` | path (`*/code_cache`) | system | low | 0 — viz TODO 9 |
 | `package_cache` | path | system | low | 15 MB |
-| `profile_snapshots` | path | system | low | ~13 MB |
-| `system_cache_dir` | path (`/cache`, `resource-cache`) | system | medium | ~6 MB |
-| `staging_tmp` | path (`/data/local/tmp`) | system | **high** | **1,5 GB** |
+| `profile_snapshots` | path | system | **high** | ~5 MB |
+| `staging_tmp` | path (`/data/local/tmp/*`, bez podadresářů) | system | **high** | ~15 MB |
+
+`high` = ve výchozím výběru není zaškrtnuté.
+
+**Zrušeno `system_cache_dir`** — `/cache` není cache, ale místo vzkazů pro příští
+start (`/cache/magisk/sepolicy.rule`, recovery). Celé `/cache` mělo 47 kB.
 
 **Zrušeno `apk_leftovers`** — globoval `<android_data>/*/lib/**`, což jsou
 nativní knihovny *nainstalovaných* aplikací. Spuštění by rozbilo každou appku
@@ -160,10 +173,9 @@ s nativním kódem. Skutečné zbytky potřebují porovnání se seznamem balí�
 `RootBackend.clear_app_cache()`:
 1. přečte uid z `stat -c %u /data/data/<pkg>`
 2. změří `du -sk .../cache`
-3. `am force-stop <pkg>` (selhání není fatální)
-4. `su <uid> -c 'find <cache> -mindepth 1 -delete'`
+3. `su <uid> -c 'find <cache> -mindepth 1 -delete'`
 
-Nikdy `chown`, nikdy `pm clear` na tomto tieru (to smaže i bookkeeping
+Nikdy `chown`, nikdy `am force-stop`, nikdy `pm clear` na tomto tieru (to smaže i bookkeeping
 package manageru). Soubor vytvořený rootem v app datech = rozbitá appka.
 
 ## UI
@@ -191,9 +203,10 @@ package manageru). Soubor vytvořený rootem v app datech = rozbitá appka.
 cd app && python3 -m pytest src/test/python -q
 ```
 
-Soubory: `test_core.py`, `test_enumeration.py`, `test_progress.py`.
+Soubory: `test_core.py`, `test_enumeration.py`, `test_progress.py`,
+`test_staging_tmp.py`, `test_sqlite.py` (skutečné databáze, ne samá `x`).
 
-**Aktuální stav: 128 passed** (Python) + 7 JVM testů `ShellSessionTest`
+**Aktuální stav: 187 passed, 1 skipped** (Python) + JVM testy `ShellSessionTest`
 (`gradle :app:testDebugUnitTest`, běží v CI — lokálně gradle nejde).
 
 Pokrývají mimo jiné:
@@ -228,7 +241,7 @@ Všechno níže má regresní test; co šlo, je ověřené na zařízení přes
 | non-root tier nesmazal **nic** ve sdíleném úložišti (scan našel, apply spadl „outside allowed roots“ na každém souboru) | `shared_storage` se odvozuje z `all_files`; s oprávněním jsou `/sdcard` a `/data/media/0` ve whitelistu | `test_nonroot_*_shared_storage`; CLI: 2 soubory smazány, 0 failed |
 | apply = 4 shell příkazy na soubor | `delete_many()`, dávky po 200 | 20 souborů **82 → 3** příkazy; na zařízení 41 souborů = **1** `rm` |
 | `ShellSession.close()` nevratné → první timeout zabil tier do restartu | latch `closed` zrušen | `ShellSessionTest` (JVM) |
-| `other_databases` se nabízel, ale VACUUM cizí db nemůže uspět | `vacuum_capabilities`, cleaner vypnut s důvodem | `test_foreign_databases_are_not_offered_on_any_tier` |
+| `other_databases` se nabízel, ale VACUUM cizí db nemůže uspět | `vacuum_capabilities`, cleaner vypnut s důvodem (na rootu vyřešeno 2026-12-25) | `test_foreign_databases_are_offered_only_where_they_can_be_done` |
 | nulové soubory se ohlásily a nikdy nesmazaly | `size == 0` guard pryč | `test_zero_length_files_are_scanned_and_deleted` |
 | „Nalezeno N (0 B)“ a „Uvolněno 0 B“ | `ProgressSink` čte `bytes`/`freed_bytes`/`unknown` | `test_done_event_carries_what_was_freed` |
 | `cleaner_done` hlásil kumulativní součet jako podíl cleaneru | `bytes` = podíl cleaneru | `test_cleaner_done_reports_only_its_own_share` |
@@ -236,7 +249,7 @@ Všechno níže má regresní test; co šlo, je ověřené na zařízení přes
 | ADB tier hlásil `0 B` po úspěšném `pm clear` | `Stats.size_known`, `CleanReport.unknown`, „+ N položek neznámé velikosti“ | `test_package_clear_without_a_measurable_size_is_reported_as_unknown` |
 | `unused_app_cache` prakticky nikdy nic nevrátil (dotaz jen do okna N dní) | všechny retained intervaly od 0, chybějící záznam = nepoužito, jen spustitelné appky | — (vyžaduje zařízení s usage access) |
 | `RootBackend` obaloval každý příkaz `su -c` uvnitř root shellu | runner je root, příkazy jdou nezabalené | `test_root_backend_sends_plain_commands_to_its_runner`; na zařízení ověřeno |
-| VACUUM obcházel whitelist non-root tieru | `NonRootBackend.vacuum_db` guarduje | `test_nonroot_vacuum_respects_the_whitelist` |
+| VACUUM obcházel whitelist non-root tieru | `NonRootBackend.vacuum_db` guarduje | `test_the_whitelist_holds_for_databases_too` |
 | `missing` se uživateli zobrazoval jako `other_app_data, shell` | `missing_labels` v češtině | CLI: „chybí: Data jiných aplikací, přístup k shellu“ |
 | „Vyčistit“ mazalo bez potvrzení | `AlertDialog` s počtem čističů, nálezem a HIGH-risk varováním | — |
 | `detectModes()`+`reload()` běžely 2× při startu a pozdní reload přepsal výběr | jednou; `reload(resetSelection)` | — |
@@ -257,6 +270,34 @@ Všechno níže má regresní test; co šlo, je ověřené na zařízení přes
   `find -path`, `find -mindepth 1 -delete` — vše funguje
 - `/system/bin/sqlite3` na zařízení **není** (ani v xbin, ani v apexu)
 
+## Zprovoznění sqlite a audit mazání (2026-12-25)
+
+**VACUUM v aplikaci nikdy nefungoval a ukončil celé čištění.** `_vacuum_callable()`
+volal Chaquopy proxy napřímo (`callable()` je u ní vždy pravda) → `TypeError`,
+který `apply()` nechytal. Obě ostrá root čištění v záznamech aplikace končí přesně
+před první databází, bez události `done`. Všechny čističe zařazené za
+`own_databases` tedy na zařízení **poprvé poběží až teď** — proto šly s opravou
+i změny, které je dělají bezpečnými.
+
+| co bylo rozbité | oprava | doklad |
+|---|---|---|
+| VACUUM → `TypeError`, konec čištění | volá se `.run(path, statement)`; vadná položka = jeden `failed` | `test_vacuum_reaches_the_kotlin_runner_…`, `test_one_exploding_entry_…` |
+| cizí databáze nešly vůbec | `sqlite3` pod uid vlastníka, rootfs půjčený přes stdin | na zařízení 417 792 → 212 992 B, `integrity_check = ok`, vlastník, práva i SELinux štítek beze změny |
+| žurnál po přerušeném VACUUM by aplikaci zamkl | `runcon` s úrovní databáze | `kill -9` uprostřed 62MB databáze: žurnál se správným štítkem, po otevření `ok` a původní stav |
+| scan sliboval celou velikost databází (873 MB místo 19 MB) | volné stránky z hlavičky | `test_scan_promises_only_the_free_pages` |
+| VACUUM mohl přečíslovat `rowid`, na které se aplikace odkazuje | `_ROWID_PROBE`, přeskočit | `test_a_database_whose_rows_would_be_renumbered_…` |
+| čištění cache násilně zastavilo všech 408 aplikací | žádný `am force-stop` | `test_clearing_a_cache_never_stops_the_app` |
+| `system_cache_dir` by smazal pravidla Magisku | čistič zrušen, `/cache` v `FORBIDDEN_ROOTS` | `test_cleaner_never_targets_live_state` |
+| `staging_tmp` by vyprázdnil podadresáře se zálohami (3 GB), popis sliboval „adresáře zůstanou“ | jen volné soubory; engine začal číst `Target.recursive` | `test_a_flat_target_leaves_subdirectories_alone` |
+| `profile_snapshots` ve výchozím výběru spolu s `dalvik_cache` | `high`, pravdivý popis | `test_compilation_profiles_are_opt_in` |
+
+**Třídy z Kotlinu spuštěné na zařízení bez APK** (`app_process`, umask 077 jako
+v aplikaci, loader 1.0.2): `RootfsInstaller` přešel z verze 1 na 2 i při volání ze
+dvou vláken, starý obsah zmizel a adresáře jsou 0755; `GuestSelfTest` = true;
+`VacuumRunner` vrací správný JSON, chyba SQL má `code 1`, `VACUUM` 417 792 → 8 192 B.
+
+**Zatím neověřeno:** samotné APK s těmito změnami (na telefonu je starší verze).
+
 ## Známé limity / TODO
 
 1. APK se staví jen v CI; artefakt `bleachbit-droid-debug`.
@@ -276,10 +317,13 @@ Všechno níže má regresní test; co šlo, je ověřené na zařízení přes
    vypíše zvlášť.
 8. Chybí: notifikace o průběhu, golden reference z fáze 0, skutečné zbytky
    po odinstalovaných appkách (chce porovnání se seznamem balíčků),
-   ikona aplikace (`bb.png` není v `res/`), VACUUM cizích databází (chtělo by
-   `sqlite3` spustitelný pod uid vlastníka).
-9. Kotlin kód se lokálně nedá zkompilovat (aapt2 x86-64, chybí truststore) —
-   změny v Kotlinu ověří až CI.
+   ikona aplikace (`bb.png` není v `res/`).
+9. Audit našel místa, která žádný čistič neumí: `no_backup/.webview_*_<pid>`
+   (1,6 GB nul v jedné aplikaci), `/data/local/traces` (přes 1 GB), `code_cache`
+   v `/data/user_de/0` (38 MB, čistič hledá jen v `/data/data`) a `/data/miuilog`
+   (20 MB). Rozšířit až po dohodě, podrobnosti v `mazani.md`.
+10. ADB tier nevidí vlastní data aplikace (`filesDir` je 0700), takže `app_cache`
+    a `own_databases` tam sice nabízí, ale nic nenajde.
 
 ## Historie
 
