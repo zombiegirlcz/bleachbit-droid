@@ -108,8 +108,10 @@ class CliShellRunner:
         return proc.returncode, proc.stdout, proc.stderr
 
 
-def make_vacuum_runner(args: argparse.Namespace) -> Callable[[str], tuple[int, str, str]] | None:
-    """Build the ``VACUUM`` callback, or ``None`` when SQLite cleaners are off.
+def make_vacuum_runner(
+    args: argparse.Namespace,
+) -> Callable[[str, str], tuple[int, str, str]] | None:
+    """Build the ``sqlite3`` callback, or ``None`` when SQLite cleaners are off.
 
     Two shapes are supported:
 
@@ -125,12 +127,12 @@ def make_vacuum_runner(args: argparse.Namespace) -> Callable[[str], tuple[int, s
         rootfs = os.path.abspath(args.rootfs)
         sqlite3 = os.path.join(rootfs, "usr", "bin", "sqlite3")
 
-        def vacuum_bundled(path: str) -> tuple[int, str, str]:
+        def vacuum_bundled(path: str, statement: str) -> tuple[int, str, str]:
             env = dict(os.environ)
             env["ELF_ROOTFS"] = rootfs
             try:
                 proc = subprocess.run(
-                    [loader, "--ownall", sqlite3, path, "VACUUM;"],
+                    [loader, "--ownall", sqlite3, "-batch", "-bail", path, statement],
                     capture_output=True,
                     text=True,
                     timeout=TIMEOUT_SEC,
@@ -149,10 +151,10 @@ def make_vacuum_runner(args: argparse.Namespace) -> Callable[[str], tuple[int, s
     if not sqlite3:
         return None
 
-    def vacuum_plain(path: str) -> tuple[int, str, str]:
+    def vacuum_plain(path: str, statement: str) -> tuple[int, str, str]:
         try:
             proc = subprocess.run(
-                [sqlite3, path, "VACUUM;"],
+                [sqlite3, "-batch", "-bail", path, statement],
                 capture_output=True,
                 text=True,
                 timeout=TIMEOUT_SEC,
@@ -213,11 +215,19 @@ def build_backend(args: argparse.Namespace):
             roots["app_files"],
             vacuum_runner=vacuum,
             own_package=args.own_package,
+            all_files=not args.no_shared_storage,
         )
 
     if args.mode == "root":
         return RootBackend(
-            make_runner(args), vacuum_runner=vacuum, own_package=args.own_package
+            make_runner(args),
+            vacuum_runner=vacuum,
+            own_package=args.own_package,
+            # Paths as the *runner* sees them: with ``ashell`` that is the
+            # device, not the proot this process lives in.
+            guest=(args.loader, args.rootfs) if args.loader and args.rootfs else None,
+            android_data=roots["android_data"],
+            all_files=not args.no_shared_storage,
         )
 
     raise BackendError(f"unknown mode {args.mode!r}")
@@ -402,18 +412,22 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--no-shared-storage",
         action="store_true",
-        help="non-root tier without the all-files grant (shared storage denied)",
+        help="pretend the app lacks the all-files grant",
     )
     common.add_argument(
         "--own-package",
         default=os.environ.get("BB_OWN_PACKAGE", "cz.zombie.bleachbitdroid"),
-        help="package to leave alone; clearing it force-stops the clean itself",
+        help="our own package: package cleaners skip it, its databases need no su",
     )
     common.add_argument("--sdcard", default="/sdcard")
     common.add_argument("--android-data", default="/data/data")
     common.add_argument("--android-media", default="/data/media/0")
-    common.add_argument("--loader", help="bundled elf_loader binary")
-    common.add_argument("--rootfs", help="bundled glibc rootfs directory")
+    common.add_argument(
+        "--loader", help="bundled elf_loader binary (--mode root: path on the device)"
+    )
+    common.add_argument(
+        "--rootfs", help="bundled glibc rootfs (--mode root: path on the device)"
+    )
     common.add_argument("--sqlite3", help="plain sqlite3 binary instead of the bundled one")
     common.add_argument(
         "--no-sqlite", action="store_true", help="pretend no sqlite3 is available"

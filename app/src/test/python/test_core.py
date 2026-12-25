@@ -100,7 +100,12 @@ class FakeShell:
 #: `/data/app` holds the installed APKs and their `oat/*.odex`. Nothing there
 #: is disposable, however much a dalvik-cache entry named
 #: `data@app@~~hash==@pkg-hash==@base.apk@classes.dex` may look like it is.
-FORBIDDEN_ROOTS = ("/data/resource-cache", "/data/app", "/data/user", "/system")
+#:
+#: `/cache` is not a cache either. It is where recovery and Magisk leave things
+#: for the next boot: on the test device `/cache/magisk/sepolicy.rule`, the
+#: SELinux rules of all modules, rewritten at every start and read by the one
+#: after it. All of `/cache` together was 47 kB.
+FORBIDDEN_ROOTS = ("/data/resource-cache", "/data/app", "/data/user", "/system", "/cache")
 
 
 @pytest.mark.parametrize("spec", all_cleaners(), ids=lambda s: s.name)
@@ -110,6 +115,16 @@ def test_cleaner_never_targets_live_state(spec):
             assert not target.pattern.startswith(banned + "/"), (
                 f"{spec.name} targets {target.pattern}, which is not disposable"
             )
+
+
+def test_compilation_profiles_are_opt_in():
+    """5 MB back, and the price is speed.
+
+    ART compiles the apps `dalvik_cache` has just cleared from these profiles.
+    Dropping both in one default clean leaves them interpreted until the
+    profiles have been collected all over again.
+    """
+    assert by_name("profile_snapshots").risk is Risk.HIGH
 
 
 def test_an_empty_root_is_refused_instead_of_becoming_slash():
@@ -302,29 +317,28 @@ def test_adb_backend_uses_runner():
 # package operations (ADB / root)
 # ---------------------------------------------------------------------------
 
-def test_adb_clear_app_cache_runs_pm_and_force_stop():
-    shell = FakeShell({"du": (0, "16\t/x\n", "")})
-    backend = AdbBackend(shell, "/app")
+@pytest.mark.parametrize("make", [
+    lambda shell: RootBackend(shell),
+    lambda shell: AdbBackend(shell, "/app"),
+], ids=["root", "adb"])
+def test_clearing_a_cache_never_stops_the_app(make):
+    """Android's own "Clear cache" button leaves the app running; so must we.
 
-    stats = backend.clear_app_cache("com.example", force_stop=True)
-
+    A force-stopped app gets no alarms and no messages until somebody opens it,
+    its accessibility service is switched off and its keyboard replaced. Both
+    real cleans on the test device did that to all 408 packages, for nothing:
+    a cache may disappear under a running app at any time.
+    """
+    shell = FakeShell({"stat": (0, "10316\n", ""), "du": (0, "16\t/x\n", "")})
+    stats = make(shell).clear_app_cache("com.example")
     assert stats.bytes == 16 * 1024
-    assert any(c == "am force-stop com.example" for c in shell.calls)
-    assert any(c.endswith("pm clear --cache-only com.example") for c in shell.calls)
+    assert not any("force-stop" in c for c in shell.calls), shell.calls
 
 
-def test_adb_clear_app_cache_can_skip_force_stop():
+def test_adb_clears_a_cache_through_the_package_manager():
     shell = FakeShell()
-    backend = AdbBackend(shell, "/app")
-    backend.clear_app_cache("com.example", force_stop=False)
-    assert not any(c.startswith("am force-stop") for c in shell.calls)
-
-
-def test_adb_clear_app_cache_survives_force_stop_failure():
-    shell = FakeShell({"am force-stop": (1, "", "nope")})
-    backend = AdbBackend(shell, "/app")
-    backend.clear_app_cache("com.example", force_stop=True)
-    assert any("pm clear" in c for c in shell.calls)
+    AdbBackend(shell, "/app").clear_app_cache("com.example")
+    assert any(c.endswith("pm clear --cache-only com.example") for c in shell.calls)
 
 
 def test_adb_clear_app_cache_propagates_pm_failure():
@@ -435,7 +449,7 @@ def test_a_real_clear_is_bounded_by_a_timeout():
     shell = FakeShell({"command -v timeout": (0, "/system/bin/timeout\n", "")})
     backend = AdbBackend(shell, "/app")
 
-    backend.clear_app_cache("com.example", force_stop=False)
+    backend.clear_app_cache("com.example")
 
     clears = [c for c in shell.calls if "pm clear" in c]
     assert clears == [
@@ -455,7 +469,7 @@ def test_a_device_without_timeout_is_taken_at_its_word():
     assert backend.supports_package_clear is True
     assert not any("package clear" in c for c in shell.calls)
 
-    backend.clear_app_cache("com.example", force_stop=False)
+    backend.clear_app_cache("com.example")
     assert any(c == "pm clear --cache-only com.example" for c in shell.calls)
 
 
@@ -502,11 +516,10 @@ def test_root_backend_clears_cache_as_the_apps_own_uid():
     shell = FakeShell({
         "stat": (0, "10316\n", ""),
         "du": (0, "150748\t/data/data/com.example/cache\n", ""),
-        "am force-stop": (0, "", ""),
     })
     backend = RootBackend(shell)
 
-    stats = backend.clear_app_cache("com.example", force_stop=True)
+    stats = backend.clear_app_cache("com.example")
 
     # measured before deleting, so the caller can report what was freed
     assert stats.bytes == 150748 * 1024
@@ -531,9 +544,10 @@ def test_root_backend_clears_cache_as_the_apps_own_uid():
 #                    user=0: from process:7806
 #   ActivityManager: Killing 14604:cz.zombie.bleachbitdroid/u0a316 (adj 0)
 #
-# No exception, no signal — `clear_app_cache` ran `am force-stop` on every
-# package `pm list packages` returned, our own among them. The clean died
-# halfway through and took its report with it.
+# No exception, no signal — `clear_app_cache` used to run `am force-stop` on
+# every package `pm list packages` returned, our own among them. The clean died
+# halfway through and took its report with it. Nothing is force-stopped any
+# more; our own package still stays out, its cache belongs to `app_cache`.
 
 def test_a_package_cleaner_skips_our_own_app(roots):
     shell = FakeShell({
@@ -568,7 +582,7 @@ def test_the_unused_list_is_filtered_too(roots):
     assert {e.package for e in report.entries} == {"com.a"}
 
 
-def test_applying_never_force_stops_our_own_app(roots):
+def test_applying_never_touches_our_own_package(roots):
     shell = FakeShell({
         "pm list packages": (
             0,
@@ -597,8 +611,7 @@ def test_clearing_our_own_package_is_refused_outright(make):
     with pytest.raises(BackendError):
         backend.clear_app_cache("cz.zombie.bleachbitdroid")
 
-    assert not any("force-stop" in c for c in shell.calls), shell.calls
-    assert not any("pm clear" in c for c in shell.calls), shell.calls
+    assert not any("pm clear" in c or "-delete" in c for c in shell.calls), shell.calls
 
 
 def test_an_app_without_a_data_directory_is_not_a_failure():
@@ -630,7 +643,7 @@ def test_an_app_without_a_cache_directory_is_not_a_failure():
     shell = FakeShell({"stat": (0, "10316\n", "")})
     backend = RootBackend(shell)
 
-    stats = backend.clear_app_cache("com.example", force_stop=False)
+    stats = backend.clear_app_cache("com.example")
 
     assert stats.files == 0
     # the existence test travels inside the one command, as the app's own uid
@@ -651,7 +664,7 @@ def test_a_real_clear_failure_is_still_reported():
     backend = RootBackend(shell)
 
     with pytest.raises(BackendError):
-        backend.clear_app_cache("com.example", force_stop=False)
+        backend.clear_app_cache("com.example")
 
 
 def test_root_backend_requires_runner_when_not_root():
@@ -873,7 +886,7 @@ def test_as_list_variants():
     assert api._as_list(["a"]) == ["a"]
 
 # ---------------------------------------------------------------------------
-# sqlite cleaners (VACUUM through the injected runner)
+# sqlite cleaners: which tier offers them (what they do is in test_sqlite.py)
 # ---------------------------------------------------------------------------
 
 def _sqlite_specs():
@@ -903,133 +916,6 @@ def test_nonroot_with_vacuum_runner_can_run_own_databases(roots):
     assert "own_databases" in runnable
     # other apps' databases still need a higher tier
     assert "other_databases" not in runnable
-
-
-def test_scan_finds_databases(roots, tree: Path):
-    db = tree / "app.db"
-    db.write_bytes(b"SQLite format 3" + b"\0" * 100)
-
-    backend = NonRootBackend([str(tree)], vacuum_runner=lambda path: (0, "", ""))
-    report = engine.scan(backend, roots, ["own_databases"])
-
-    paths = {e.path for e in report.entries}
-    assert str(db) in paths
-    assert report.total_bytes == len(b"SQLite format 3" + b"\0" * 100)
-
-
-def test_scan_ignores_directories_named_db(roots, tree: Path):
-    (tree / "notadb.db").mkdir()
-
-    backend = NonRootBackend([str(tree)], vacuum_runner=lambda path: (0, "", ""))
-    report = engine.scan(backend, roots, ["own_databases"])
-    assert report.entries == []
-
-
-def test_apply_calls_vacuum_runner_not_delete(roots, tree: Path):
-    db = tree / "app.db"
-    db.write_bytes(b"x" * 500)
-    called = []
-
-    def vacuum(path):
-        called.append(path)
-        # Emulate VACUUM rewriting the file smaller.
-        open(path, "wb").write(b"y" * 100)
-        return (0, "", "")
-
-    backend = NonRootBackend([str(tree)], vacuum_runner=vacuum)
-    report = engine.apply(backend, roots, ["own_databases"], dry_run=False)
-
-    assert called == [str(db)]
-    assert db.exists(), "VACUUM must not delete the database"
-    assert report.freed_bytes == 400
-    assert report.failed == 0
-
-
-def test_apply_dry_run_does_not_vacuum(roots, tree: Path):
-    (tree / "app.db").write_bytes(b"x" * 500)
-    called = []
-
-    backend = NonRootBackend([str(tree)], vacuum_runner=lambda p: called.append(p) or (0, "", ""))
-    report = engine.apply(backend, roots, ["own_databases"], dry_run=True)
-
-    assert called == []
-    assert report.freed_bytes == 500
-    assert all(r.result.value == "dry_run" for r in report.log)
-
-
-def test_apply_reports_vacuum_failure(roots, tree: Path):
-    (tree / "app.db").write_bytes(b"x" * 500)
-
-    backend = NonRootBackend(
-        [str(tree)], vacuum_runner=lambda path: (1, "", "file is not a database")
-    )
-    report = engine.apply(backend, roots, ["own_databases"], dry_run=False)
-
-    assert report.failed == 1
-    assert report.freed_bytes == 0
-    assert any("not a database" in r.reason for r in report.log)
-
-
-def test_vacuum_grows_file_reports_zero_not_negative(roots, tree: Path):
-    db = tree / "app.db"
-    db.write_bytes(b"x" * 100)
-
-    def vacuum(path):
-        open(path, "wb").write(b"y" * 500)
-        return (0, "", "")
-
-    backend = NonRootBackend([str(tree)], vacuum_runner=vacuum)
-    report = engine.apply(backend, roots, ["own_databases"], dry_run=False)
-    assert report.freed_bytes == 0
-
-
-def test_api_registers_vacuum_runner(roots, tree: Path):
-    db = tree / "app.db"
-    db.write_bytes(b"x" * 400)
-    seen = []
-
-    api.set_vacuum_runner(lambda path: json.dumps(
-        {"code": 0 if seen.append(path) is None else 0, "stdout": "", "stderr": ""}
-    ))
-    try:
-        payload = json.dumps(
-            {"mode": "nonroot", "cleaners": ["own_databases"], "dry_run": False, **roots}
-        )
-        out = json.loads(api.apply_clean(payload))
-        assert "error" not in out, out
-        assert seen == [str(db)]
-    finally:
-        api._VACUUM_RUNNER = None
-
-
-def test_api_accepts_object_runner_with_run_method(roots, tree: Path):
-    """Chaquopy hands Python a Java object that is not `callable()`.
-
-    Regression: `_vacuum_callable()` used to call the proxy directly, which
-    raised `TypeError: VacuumRunner is not callable` on device.
-    """
-    db = tree / "app.db"
-    db.write_bytes(b"x" * 400)
-    seen = []
-
-    class JavaStyleRunner:
-        """Mimics a Chaquopy proxy: a method, no __call__."""
-
-        def run(self, path):
-            seen.append(path)
-            return json.dumps({"code": 0, "stdout": "", "stderr": ""})
-
-    api.set_vacuum_runner(JavaStyleRunner())
-    try:
-        assert not callable(api._VACUUM_RUNNER)
-        payload = json.dumps(
-            {"mode": "nonroot", "cleaners": ["own_databases"], "dry_run": False, **roots}
-        )
-        out = json.loads(api.apply_clean(payload))
-        assert "error" not in out, out
-        assert seen == [str(db)]
-    finally:
-        api._VACUUM_RUNNER = None
 
 
 # ---------------------------------------------------------------------------
@@ -1119,64 +1005,3 @@ def test_zero_length_files_are_scanned_and_deleted(tree: Path, roots: dict[str, 
 
     engine.apply(backend, roots, ["app_cache"], dry_run=False)
     assert not (tree / "cache" / "empty.bin").exists()
-
-
-# ---------------------------------------------------------------------------
-# databases: only where sqlite3 can run as the owner of the file
-# ---------------------------------------------------------------------------
-
-def test_foreign_databases_are_not_offered_on_any_tier():
-    """The bundled sqlite3 can only ever run as our own uid.
-
-    It lives in our filesDir (mode 0700) and the device ships no system
-    sqlite3, so VACUUMing another app's database would mean running as root
-    and leaving root-owned journal files in foreign app data — the failure this
-    project already paid for once. The cleaner must be withheld, not offered
-    and then failed.
-    """
-    for backend in (
-        RootBackend(FakeShell(), vacuum_runner=lambda path: (0, "", "")),
-        AdbBackend(FakeShell(), "/app", vacuum_runner=lambda path: (0, "", "")),
-    ):
-        assert backend.supports_sqlite
-        assert backend.can_vacuum([Capability.APP_DATA])
-        assert not backend.can_vacuum([Capability.OTHER_APP_DATA])
-
-        by = {c["name"]: c for c in engine.describe(backend)}
-        assert not by["other_databases"]["enabled"], backend.name
-        assert "sqlite3_as_owner" in by["other_databases"]["missing"]
-        # ...while our own databases stay available.
-        assert by["own_databases"]["enabled"], backend.name
-        assert "other_databases" not in [
-            s.name for s in engine.select_cleaners(backend)
-        ]
-
-
-def test_nonroot_vacuum_respects_the_whitelist(tmp_path: Path):
-    """Regression: `kind=sqlite` bypassed the root whitelist entirely.
-
-    `_SqliteMixin.vacuum_db` handed the path straight to the runner, so any
-    database the process could open was rewritable regardless of the roots the
-    backend was configured with (AGENTS.md §6/4).
-    """
-    outside = tmp_path / "outside.db"
-    outside.write_bytes(b"SQLite format 3\x00")
-    inside_root = tmp_path / "allowed"
-    inside_root.mkdir()
-    inside = inside_root / "ok.db"
-    inside.write_bytes(b"SQLite format 3\x00")
-
-    vacuumed: list[str] = []
-
-    def runner(path: str):
-        vacuumed.append(path)
-        return 0, "", ""
-
-    backend = NonRootBackend([str(inside_root)], vacuum_runner=runner)
-
-    backend.vacuum_db(str(inside))
-    assert vacuumed == [str(inside)]
-
-    with pytest.raises(BackendError):
-        backend.vacuum_db(str(outside))
-    assert vacuumed == [str(inside)], "the runner must not even be called"

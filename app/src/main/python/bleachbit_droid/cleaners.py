@@ -83,7 +83,7 @@ CLEANERS: tuple[CleanerSpec, ...] = (
     # rm -rf on /data/data/<pkg>/cache (safe against open files).
     CleanerSpec(
         name="other_app_cache",
-        description="Mezipaměť ostatních aplikací (~300 MB)",
+        description="Mezipaměť ostatních aplikací (~2 GB)",
         requires=(Capability.OTHER_APP_DATA,),
         risk=Risk.MEDIUM,
         kind=Kind.PACKAGE,
@@ -107,21 +107,29 @@ CLEANERS: tuple[CleanerSpec, ...] = (
             Target(f"{APP_FILES}/databases/*.db", Capability.APP_DATA),
         ),
     ),
+    # HIGH only to stay unticked by default. Every database is checked first and
+    # rewritten as its owner, but it is somebody else's data and the gain is
+    # small: Android's own SQLite defaults to auto_vacuum, so on the test phone
+    # 1626 databases (873 MB) held 19 MB of free pages, most of it in one app.
+    #
+    # `/**` and not `/*.db`: many apps leave the extension out, the header check
+    # sorts out the rest, and a `<fixed>/**` pattern is the one the shell tiers
+    # can enumerate without walking all of /data/data.
     CleanerSpec(
         name="other_databases",
-        description="Databáze ostatních aplikací (VACUUM)",
+        description="Databáze zavřených aplikací (VACUUM)",
         requires=(Capability.OTHER_APP_DATA,),
-        risk=Risk.MEDIUM,
+        risk=Risk.HIGH,
         kind=Kind.SQLITE,
         paths=(
-            Target(f"{ANDROID_DATA}/*/databases/*.db", Capability.OTHER_APP_DATA),
+            Target(f"{ANDROID_DATA}/*/databases/**", Capability.OTHER_APP_DATA),
         ),
     ),
 
     # -- root tier -------------------------------------------------------
     CleanerSpec(
         name="logcat_dumps",
-        description="Zachycené systémové logy a ANR (~10 MB)",
+        description="Zachycené systémové logy a ANR (~20 MB)",
         requires=(Capability.SYSTEM,),
         risk=Risk.MEDIUM,
         paths=(
@@ -130,13 +138,14 @@ CLEANERS: tuple[CleanerSpec, ...] = (
             Target("/data/system/dropbox/**", Capability.SYSTEM),
         ),
     ),
-    # Measured: /data/dalvik-cache is ~850 MB on this device, by far the
-    # largest reclaimable directory. ART rebuilds the .dex/.oat files on the
-    # next app launch, so deleting them is safe; the engine never removes the
-    # glob root directory itself, only its leaves.
+    # Measured: 400-850 MB on this device, compiled code of system apps only; the
+    # boot image lives elsewhere (/data/misc/apexdata/com.android.art) and must
+    # never be touched. Nothing is lost, but the apps run interpreted until
+    # Android compiles them again, which it does at night on the charger, not at
+    # the next launch.
     CleanerSpec(
         name="dalvik_cache",
-        description="ART/Dalvik cache všech aplikací (~850 MB)",
+        description="ART/Dalvik cache aplikací (~400 MB), do nočního překladu startují pomaleji",
         requires=(Capability.SYSTEM,),
         risk=Risk.MEDIUM,
         paths=(
@@ -164,11 +173,15 @@ CLEANERS: tuple[CleanerSpec, ...] = (
             Target("/data/system/package_cache/**", Capability.SYSTEM),
         ),
     ),
+    # HIGH only to stay unticked by default: nothing breaks, it is just a bad
+    # trade. ART compiles the apps that `dalvik_cache` has cleared from these
+    # profiles, so without them they stay interpreted until the profiles have
+    # been collected all over again.
     CleanerSpec(
         name="profile_snapshots",
-        description="Profily ART/kompilace aplikací (~6 MB)",
+        description="Profily ART (~5 MB), aplikace se pak déle spouštějí pomaleji",
         requires=(Capability.SYSTEM,),
-        risk=Risk.LOW,
+        risk=Risk.HIGH,
         paths=(
             Target("/data/misc/profiles/cur/**", Capability.SYSTEM),
             Target("/data/misc/profiles/ref/**", Capability.SYSTEM),
@@ -183,30 +196,25 @@ CLEANERS: tuple[CleanerSpec, ...] = (
     # OverlayManager references those by path, so deleting one takes SystemUI's
     # colour theme with it. The whole directory was 41 kB (2 kB of it the live
     # overlays), which buys nothing against that risk.
-    CleanerSpec(
-        name="system_cache_dir",
-        description="Systémová /cache",
-        requires=(Capability.SYSTEM,),
-        risk=Risk.MEDIUM,
-        paths=(
-            Target("/cache/**", Capability.SYSTEM),
-        ),
-    ),
-    # /data/local/tmp is a shared scratch directory: 1.5 GB here, but other
-    # tooling puts files there on purpose, so it stays HIGH risk and off by
-    # default in the UI (only cleaners the user selects are run).
+    #
+    # `/cache` is NOT included either, and for the same reason. It is where
+    # recovery and Magisk leave things for the next boot: on the test device
+    # `/cache/magisk/sepolicy.rule` holds the SELinux rules of all modules. All of
+    # `/cache` together was 47 kB there.
+    #
+    # /data/local/tmp is a shared scratch directory: other tooling puts files
+    # there on purpose, so it stays HIGH risk and off by default in the UI (only
+    # cleaners the user selects are run). Loose files only, never the contents
+    # of a subdirectory: those hold tools (shz/, lib/) and, on the test device,
+    # 3 GB of backups that a recursive pattern would have emptied while the
+    # description promised that "directories stay".
     CleanerSpec(
         name="staging_tmp",
-        description="Soubory ve /data/local/tmp (~1,5 GB), adresáře zůstanou",
+        description="Volné soubory ve /data/local/tmp, podadresáře zůstanou i s obsahem",
         requires=(Capability.SYSTEM,),
         risk=Risk.HIGH,
         paths=(
-            # Recursive, but the engine only ever deletes *files* (list_sized
-            # filters to -type f / -type l and never yields a directory), so the
-            # directory tree itself survives. That matters here: the tools kept
-            # in /data/local/tmp live in subdirectories (shz/, lib/, ad/), and
-            # only the loose one-off files in them are disposable.
-            Target("/data/local/tmp/**", Capability.SYSTEM),
+            Target("/data/local/tmp/*", Capability.SYSTEM, recursive=False),
         ),
     ),
     # NOTE: an earlier ``apk_leftovers`` cleaner globbed

@@ -55,6 +55,8 @@ class Target:
 
     ``pattern`` may contain ``*`` (single segment glob) and ``**`` (recursive).
     ``requires`` is the capability needed to actually reach the path.
+    A directory that matches contributes everything below it; ``recursive=False``
+    turns that off, so ``dir/*`` means the files lying directly in ``dir``.
     """
 
     pattern: str

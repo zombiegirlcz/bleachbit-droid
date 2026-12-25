@@ -18,6 +18,11 @@ import java.io.File
  *
  * Only `libelf_loader.so` (a bionic binary) goes to `jniLibs`, so Android
  * extracts it and the app is allowed to `execve` it.
+ *
+ * The directories are world-enterable on purpose. On the root tier `sqlite3`
+ * has to run as the app that owns a database; root opens this directory and
+ * hands it over as an open descriptor. Nobody can get here by path, because the
+ * app's data directory above it stays 0700.
  */
 object RootfsInstaller {
 
@@ -26,14 +31,19 @@ object RootfsInstaller {
     private const val VERSION_MARKER = ".rootfs-version"
 
     /** Bump when the bundled rootfs changes so installs re-extract. */
-    private const val VERSION = 1
+    private const val VERSION = 2
 
     fun rootfsDir(context: Context): File = File(context.filesDir, ASSET_ROOT)
 
     fun loaderPath(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libelf_loader.so")
 
-    /** Extract the rootfs if needed. Safe to call often. */
+    /**
+     * Extract the rootfs if needed. Safe to call often, and from any thread:
+     * without the lock a clean started right after an update would delete the
+     * directory another thread was still filling.
+     */
+    @Synchronized
     fun ensure(context: Context): File {
         val root = rootfsDir(context)
         val marker = File(root, VERSION_MARKER)
@@ -71,6 +81,12 @@ object RootfsInstaller {
                 target.setReadable(true, false)
                 files++
             }
+        }
+
+        // Apps run with umask 077, so mkdirs() left these at 0700.
+        root.walkTopDown().filter { it.isDirectory }.forEach {
+            it.setReadable(true, false)
+            it.setExecutable(true, false)
         }
 
         marker.writeText(VERSION.toString())

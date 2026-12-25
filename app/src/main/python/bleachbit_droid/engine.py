@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import re
 
-from .backends import BackendError, PrivilegeBackend, Stats
+from .backends import BackendError, BackendSkip, PrivilegeBackend, Stats
 from .capabilities import CAPABILITY_LABELS, missing
 from .cleaners import all_cleaners, by_name
 from .models import (
@@ -138,10 +138,15 @@ def describe(backend: PrivilegeBackend) -> list[dict]:
             if "package_clear" not in miss:
                 miss.append("package_clear")
         if spec.kind is Kind.SQLITE and not backend.can_vacuum(spec.requires):
-            # Two different reasons, and the user can only act on one of them:
-            # a missing tool is a bug, a database we may not touch as its owner
-            # is a permanent property of the tier.
-            token = "sqlite3" if not backend.supports_sqlite else "sqlite3_as_owner"
+            # Three different reasons, and the user can only act on the second:
+            # a missing tool is a bug, the all-files grant can be given, and a
+            # database we may not touch as its owner is a property of the tier.
+            if not backend.supports_sqlite:
+                token = "sqlite3"
+            elif Capability.SHARED_STORAGE in spec.requires:
+                token = Capability.SHARED_STORAGE
+            else:
+                token = "sqlite3_as_owner"
             if token not in miss:
                 miss.append(token)
         item = spec.to_dict()
@@ -204,6 +209,18 @@ def scan(
         except Exception:  # noqa: BLE001 - progress is best effort
             pass
 
+    def record_unlisted(cleaner: str, pattern: str, exc: Exception) -> None:
+        report.log.append(
+            LogRecord(
+                backend=backend.name,
+                cleaner=cleaner,
+                path=pattern,
+                action=Action.SCAN,
+                result=Result.FAILED,
+                reason=str(exc),
+            )
+        )
+
     specs = select_cleaners(backend, names)
     emit("scan_start", backend=backend.name, cleaners=[s.name for s in specs])
 
@@ -232,21 +249,37 @@ def scan(
                         )
                     )
                     continue
-                for match in _glob(backend, pattern):
-                    if not backend.exists(match) or not backend.is_file(match):
+                try:
+                    databases = backend.list_databases(pattern)
+                except (BackendError, OSError) as exc:
+                    record_unlisted(spec.name, pattern, exc)
+                    continue
+                for db in databases:
+                    if db.path in seen:
                         continue
-                    if match in seen:
+                    seen.add(db.path)
+                    if db.blocked:
+                        report.log.append(
+                            LogRecord(
+                                backend=backend.name,
+                                cleaner=spec.name,
+                                path=db.path,
+                                action=Action.SKIP,
+                                bytes=db.free,
+                                result=Result.DENIED,
+                                reason=db.blocked,
+                            )
+                        )
+                        emit("skip", cleaner=spec.name, path=db.path, bytes=db.free, reason=db.blocked)
                         continue
-                    seen.add(match)
-                    try:
-                        size = backend.size(match)
-                    except (BackendError, OSError):
-                        continue
+                    # The free pages, not the file: VACUUM keeps the data, so
+                    # reporting the file size promised what it cannot deliver
+                    # (873 MB instead of 19 MB on the test phone).
                     report.entries.append(
                         Entry(
                             cleaner=spec.name,
-                            path=match,
-                            size=size,
+                            path=db.path,
+                            size=db.free,
                             is_dir=False,
                             requires=target.requires,
                         )
@@ -255,13 +288,28 @@ def scan(
                         LogRecord(
                             backend=backend.name,
                             cleaner=spec.name,
-                            path=match,
+                            path=db.path,
                             action=Action.SCAN,
-                            bytes=size,
+                            bytes=db.free,
                             result=Result.OK,
                             reason="database",
                         )
                     )
+                    emit(
+                        "found",
+                        cleaner=spec.name,
+                        path=db.path,
+                        bytes=db.free,
+                        total_bytes=report.total_bytes,
+                        entries=len(report.entries),
+                    )
+            emit(
+                "cleaner_done",
+                cleaner=spec.name,
+                bytes=report.total_bytes - base_bytes,
+                entries=len(report.entries) - base_entries,
+                total_bytes=report.total_bytes,
+            )
             continue
 
         if spec.kind is Kind.PACKAGE:
@@ -328,17 +376,12 @@ def scan(
             try:
                 sized = backend.list_sized(pattern)
             except (BackendError, OSError) as exc:
-                report.log.append(
-                    LogRecord(
-                        backend=backend.name,
-                        cleaner=spec.name,
-                        path=pattern,
-                        action=Action.SCAN,
-                        result=Result.FAILED,
-                        reason=str(exc),
-                    )
-                )
+                record_unlisted(spec.name, pattern, exc)
                 continue
+
+            if not target.recursive:
+                depth = pattern.count("/")
+                sized = [(leaf, size) for leaf, size in sized if leaf.count("/") == depth]
 
             for leaf, size in sized:
                 if leaf in seen:
@@ -477,6 +520,28 @@ def apply(
             reason=reason,
         )
 
+    def record_skipped(index: int, entry: Entry, reason: str) -> None:
+        report.log.append(
+            LogRecord(
+                backend=backend.name,
+                cleaner=entry.cleaner,
+                path=entry.path,
+                action=Action.SKIP,
+                bytes=entry.size,
+                result=Result.DENIED,
+                reason=reason,
+            )
+        )
+        emit(
+            "skip",
+            index=index,
+            total=total,
+            path=entry.path,
+            cleaner=entry.cleaner,
+            bytes=entry.size,
+            reason=reason,
+        )
+
     # Plain file deletions are batched (see PrivilegeBackend.delete_many): on a
     # shell backend the per-file path cost four commands per file, so clearing
     # /data/dalvik-cache meant thousands of round trips for a scan that had
@@ -502,27 +567,7 @@ def apply(
     for index, entry in enumerate(scanned.entries, start=1):
         if not backend.can(entry.requires):
             flush()
-            reason = f"missing capability {entry.requires.value}"
-            report.log.append(
-                LogRecord(
-                    backend=backend.name,
-                    cleaner=entry.cleaner,
-                    path=entry.path,
-                    action=Action.SKIP,
-                    bytes=entry.size,
-                    result=Result.DENIED,
-                    reason=reason,
-                )
-            )
-            emit(
-                "skip",
-                index=index,
-                total=total,
-                path=entry.path,
-                cleaner=entry.cleaner,
-                bytes=entry.size,
-                reason=reason,
-            )
+            record_skipped(index, entry, f"missing capability {entry.requires.value}")
             continue
 
         if dry_run:
@@ -559,8 +604,14 @@ def apply(
                     stats = backend.clear_app_cache(entry.package)
                 else:
                     stats = backend.vacuum_db(entry.path)
-            except (BackendError, OSError) as exc:
-                record_failed(index, entry, str(exc))
+            except BackendSkip as exc:
+                record_skipped(index, entry, str(exc))
+                continue
+            except Exception as exc:  # noqa: BLE001 - see below
+                # Deliberately broad. A TypeError from the Kotlin bridge used to
+                # escape here, so one database took the rest of the clean with
+                # it and the log simply stopped. One bad entry is one failure.
+                record_failed(index, entry, f"{exc}" or type(exc).__name__)
                 continue
             record_deleted(index, entry, stats)
             continue

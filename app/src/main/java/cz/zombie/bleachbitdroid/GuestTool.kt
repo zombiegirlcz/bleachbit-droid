@@ -132,20 +132,9 @@ object GuestTool {
     fun shred(context: Context, path: String): Result =
         run(context, Tool.SHRED, listOf("-vzu", path))
 
-    /** Run a SQL statement against [db]. */
+    /** Run a SQL statement against [db]; same flags as `RootBackend._run_sql`. */
     fun sqlite(context: Context, db: String, sql: String): Result =
-        run(context, Tool.SQLITE3, listOf(db, sql))
-
-    /** `VACUUM` a database and report how much it shrank. */
-    fun vacuum(context: Context, db: String): Result {
-        val file = File(db)
-        val before = if (file.isFile) file.length() else 0L
-        val r = sqlite(context, db, "VACUUM;")
-        if (!r.ok) return r
-        val after = if (file.isFile) file.length() else 0L
-        val saved = (before - after).coerceAtLeast(0L)
-        return r.copy(stdout = "vacuum: $before -> $after (-$saved bytes)")
-    }
+        run(context, Tool.SQLITE3, listOf("-batch", "-bail", db, sql))
 
     private fun drain(stream: InputStream, sink: StringBuilder): Thread {
         val t = Thread {

@@ -4,31 +4,26 @@ import android.content.Context
 import org.json.JSONObject
 
 /**
- * Gives the Python core a way to `VACUUM` a SQLite database.
+ * Runs one SQL statement for the Python core, as this app's own uid.
  *
- * Python calls this with a database path and gets back the same JSON shape the
- * shell runners use (`{code, stdout, stderr}`), so `_SqliteMixin` does not need
- * to know whether the vacuum ran through the bundled loader, Shizuku or `su`.
+ * Only the statement travels: which databases may be rebuilt, what is checked
+ * first and how much it freed is decided in `_SqliteMixin`, where it can be
+ * tested without Android. The answer has the same JSON shape the shell runners
+ * use (`{code, stdout, stderr}`).
  *
- * On the non-root tier there is no shell at all: the app starts its own
- * bundled glibc `sqlite3` via [GuestTool], running as the app's uid.
+ * This covers our own and shared databases. Other apps' databases have to be
+ * opened as the app that owns them, so on the root tier `RootBackend` starts
+ * the same `sqlite3` itself through `su <uid>`.
  */
 class VacuumRunner(private val context: Context) {
 
-    @Suppress("unused") // called from Python via Chaquopy
-    fun run(path: String): String {
-        val result = JSONObject()
-        if (!GuestTool.isAvailable(context)) {
-            result.put("code", -1)
-            result.put("stdout", "")
-            result.put("stderr", "guest sqlite3 not installed")
-            return result.toString()
-        }
-
-        val r = GuestTool.vacuum(context, path)
-        result.put("code", r.exitCode)
-        result.put("stdout", r.stdout)
-        result.put("stderr", r.stderr)
-        return result.toString()
+    @Suppress("unused") // called from Python via Chaquopy, by this name
+    fun run(path: String, statement: String): String {
+        val r = GuestTool.sqlite(context, path, statement)
+        return JSONObject().apply {
+            put("code", r.exitCode)
+            put("stdout", r.stdout)
+            put("stderr", if (r.timedOut) "sqlite3 timed out" else r.stderr)
+        }.toString()
     }
 }

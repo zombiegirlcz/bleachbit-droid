@@ -68,7 +68,7 @@ object PythonBridge {
     }
 
     /**
-     * Register the bundled-`sqlite3` VACUUM bridge with the Python side.
+     * Register the bridge to the bundled `sqlite3` with the Python side.
      * Independent of the shell runners: the non-root tier has no shell.
      */
     fun registerVacuumRunner(runner: VacuumRunner) {
@@ -130,8 +130,8 @@ object PythonBridge {
 
     private fun basePayload(context: Context, mode: String): JSONObject = JSONObject().apply {
         put("mode", mode)
-        // Without this the package cleaners reach our own package and
-        // `am force-stop` kills the clean halfway through, with no report.
+        // Tells our own cache and databases, which the app cleans itself, from
+        // those of other apps, which need another uid.
         put("own_package", context.packageName)
         put("app_files", context.filesDir.absolutePath)
         put("app_cache", context.cacheDir.absolutePath)
@@ -144,6 +144,15 @@ object PythonBridge {
         // in it, so every shared-storage cleaner used to scan fine and then
         // fail on every single file.
         put("all_files", hasAllFilesAccess())
+        // Lets the root tier lend sqlite3 to the app that owns a database.
+        // ensure() rather than just the path: right after an update the rootfs
+        // is extracted again, and before that other uids cannot enter it.
+        runCatching { RootfsInstaller.ensure(context) }
+            .onSuccess { rootfs ->
+                put("guest_loader", RootfsInstaller.loaderPath(context).absolutePath)
+                put("guest_rootfs", rootfs.absolutePath)
+            }
+            .onFailure { Log.w(TAG, "guest rootfs unavailable", it) }
     }
 }
 

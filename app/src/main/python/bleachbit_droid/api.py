@@ -72,21 +72,36 @@ def _backend(data: dict[str, Any]):
     roots = _roots(data)
 
     vacuum = _vacuum_callable()
-    # Kotlin sends `context.packageName`; without it a package cleaner reaches
-    # our own package and `am force-stop` kills the clean halfway through.
+    # Kotlin sends `context.packageName`; without it our own databases would be
+    # taken for another app's and opened through `su` while we are running.
     own = str(data.get("own_package") or "")
+    all_files = bool(data.get("all_files"))
 
     if mode == "root":
         runner = _ROOT_RUNNER
         if runner is None:
             raise BackendError("root backend requested but no su runner registered")
-        return RootBackend(runner, vacuum_runner=vacuum, own_package=own)
+        # Where the bundled sqlite3 lies on the device. Without it the root tier
+        # still works, it just cannot lend sqlite3 to other apps' uids.
+        loader, rootfs = data.get("guest_loader"), data.get("guest_rootfs")
+        return RootBackend(
+            runner,
+            vacuum_runner=vacuum,
+            own_package=own,
+            guest=(str(loader), str(rootfs)) if loader and rootfs else None,
+            android_data=roots["android_data"],
+            all_files=all_files,
+        )
     if mode == "adb":
         runner = _ADB_RUNNER
         if runner is None:
             raise BackendError("adb backend requested but no runner registered")
         return AdbBackend(
-            runner, roots["app_files"], vacuum_runner=vacuum, own_package=own
+            runner,
+            roots["app_files"],
+            vacuum_runner=vacuum,
+            own_package=own,
+            all_files=all_files,
         )
     if mode == "nonroot":
         allowed = [p for p in (roots["app_files"], roots["app_cache"], roots["external"]) if p]
@@ -96,10 +111,9 @@ def _backend(data: dict[str, Any]):
         # and `external_app_cache` (the two that actually hold hundreds of
         # megabytes) were scanned and then failed on every file with
         # "outside allowed roots". Grant and capability now move together.
-        shared = bool(data.get("all_files"))
-        if shared:
+        if all_files:
             allowed += [p for p in (roots["sdcard"], roots["android_media"]) if p]
-        return NonRootBackend(allowed, vacuum_runner=vacuum, shared_storage=shared)
+        return NonRootBackend(allowed, vacuum_runner=vacuum, shared_storage=all_files)
     raise BackendError(f"unknown mode {mode!r}")
 
 
@@ -125,28 +139,27 @@ class _ShellRunner:
 
 _ADB_RUNNER: _ShellRunner | None = None
 _ROOT_RUNNER: _ShellRunner | None = None
-_VACUUM_RUNNER: Callable[[str], Any] | None = None
+_VACUUM_RUNNER: Any = None
 
 
 def _vacuum_callable():
-    """Adapt the Kotlin ``VACUUM`` runner to the callback the backends expect.
+    """Adapt the Kotlin ``VacuumRunner`` to the callback the backends expect.
 
-    Kotlin hands us ``(path) -> json`` with ``{code, stdout, stderr}``; the
-    backends call ``runner(path) -> (code, stdout, stderr)``.
+    Kotlin offers ``run(path, statement) -> json`` with ``{code, stdout,
+    stderr}``; the backends call ``runner(path, statement)`` and want a tuple.
 
-    Chaquopy passes a Java object as a proxy that is *not* ``callable()``, it
-    only exposes the methods of the class. So accept either a plain Python
-    callable (tests) or an object with a ``run(path)`` method (``VacuumRunner``).
+    Always go through ``run`` and never ask ``callable()``. Chaquopy defines
+    ``__call__`` on the proxy of *every* Java object, so that test is always
+    true, but the call itself only works for a class implementing exactly one
+    functional interface - ``VacuumRunner`` implements none and raises
+    ``TypeError``. Trusting ``callable()`` meant the app never vacuumed
+    anything and every clean died at the first database.
     """
     if _VACUUM_RUNNER is None:
         return None
 
-    target = _VACUUM_RUNNER
-    invoke = target if callable(target) else target.run
-
-    def run(path: str):
-        out = invoke(path)
-        parsed = json.loads(out) if isinstance(out, str) else out
+    def run(path: str, statement: str):
+        parsed = json.loads(_VACUUM_RUNNER.run(path, statement))
         return (
             int(parsed["code"]),
             str(parsed.get("stdout", "")),
@@ -156,14 +169,14 @@ def _vacuum_callable():
     return run
 
 
-def set_vacuum_runner(fn: Callable[[str], Any]) -> None:
-    """Register the Kotlin ``sqlite3 VACUUM`` bridge.
+def set_vacuum_runner(runner: Any) -> None:
+    """Register the Kotlin bridge to the bundled ``sqlite3``.
 
     Separate from the shell runners on purpose: on the non-root tier there is
     no shell at all, the app just starts the bundled loader itself.
     """
     global _VACUUM_RUNNER
-    _VACUUM_RUNNER = fn
+    _VACUUM_RUNNER = runner
 
 
 def set_adb_runner(fn: Callable[[str], Any]) -> None:

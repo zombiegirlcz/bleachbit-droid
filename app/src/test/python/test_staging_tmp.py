@@ -1,4 +1,4 @@
-"""Recursive cleaners must delete files but keep the directory tree.
+"""What a path cleaner may take: files only, and only as deep as it says.
 
 `/data/local/tmp` on Android is not a tmpfs and is not wiped on reboot — it is
 an ordinary directory on `/data` that accumulates whatever tools and one-off
@@ -6,10 +6,13 @@ files were put there. Measured on the test device: 75 root-owned and 41
 shell-owned files, **zero** app-owned, plus subdirectories that hold actual
 tools (`shz/`, `lib/`, `ad/`) and a dead AdGuard tmpfs mount (`adg-ca-copy/`).
 
-The `staging_tmp` cleaner is recursive on purpose (loose junk sits everywhere,
-including inside those tool directories) but must only ever remove *files*.
-Removing an empty directory would take `lib/arm64/` or `shz/` with it, which is
-how you break tooling that lives there.
+`staging_tmp` therefore takes only the loose files lying directly in it. It used
+to be recursive and promise that "directories stay" — empty ones: two months
+later 3 GB of that directory were backups somebody keeps in subdirectories, and
+one tick would have erased them. What sits in a subdirectory was put there on
+purpose.
+
+Recursive cleaners (`<app_cache>/**`) must delete files but keep the tree.
 
 Regression: `PrivilegeBackend.list_sized()` passed empty directories through on
 the local backend (`_iter_leaves()` returns them so a clean can tidy up after
@@ -39,9 +42,10 @@ PY_ROOT = HERE.parents[2] / "main" / "python"
 sys.path.insert(0, str(PY_ROOT))
 
 from bleachbit_droid import engine  # noqa: E402
-from bleachbit_droid.backends import NonRootBackend  # noqa: E402
+from bleachbit_droid.backends import NonRootBackend, RootBackend  # noqa: E402
 from bleachbit_droid.cleaners import by_name  # noqa: E402
-from bleachbit_droid.models import Risk  # noqa: E402
+from bleachbit_droid.cli import CliShellRunner  # noqa: E402
+from bleachbit_droid.models import Capability, CleanerSpec, Risk, Target  # noqa: E402
 
 
 @pytest.fixture()
@@ -69,10 +73,35 @@ def tmp_tree(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_staging_tmp_is_high_risk_and_recursive():
+def test_staging_tmp_is_high_risk_and_stays_out_of_subdirectories():
     spec = by_name("staging_tmp")
     assert spec.risk is Risk.HIGH
-    assert [p.pattern for p in spec.paths] == ["/data/local/tmp/**"]
+    assert [(p.pattern, p.recursive) for p in spec.paths] == [("/data/local/tmp/*", False)]
+
+
+@pytest.mark.parametrize("make", [
+    lambda tree: NonRootBackend([str(tree)]),
+    lambda tree: RootBackend(CliShellRunner(["sh", "-c"])),
+], ids=["local", "shell"])
+def test_a_flat_target_leaves_subdirectories_alone(tmp_tree: Path, make, monkeypatch):
+    """`recursive=False` was declared on `Target` and read by nobody.
+
+    A plain `*` does not say it: it matches the subdirectories as well, and a
+    directory that matches contributes everything below it.
+    """
+    spec = CleanerSpec(
+        name="flat",
+        description="",
+        requires=(Capability.APP_DATA,),
+        risk=Risk.LOW,
+        paths=(Target("<app_cache>/*", Capability.APP_DATA, recursive=False),),
+    )
+    monkeypatch.setattr(engine, "by_name", lambda name: spec)
+
+    report = engine.scan(make(tmp_tree), {"app_cache": str(tmp_tree)}, ["flat"])
+    assert {e.path for e in report.entries} == {
+        str(tmp_tree / "loose.apk"), str(tmp_tree / "bb.png"),
+    }
 
 
 # ---------------------------------------------------------------------------

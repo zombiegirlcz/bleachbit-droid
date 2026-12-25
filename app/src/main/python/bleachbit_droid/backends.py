@@ -4,10 +4,11 @@ Rule of the project (AGENTS.md §10): every filesystem mutation goes through a
 backend. No cleaner and no engine may call ``os.remove``/``shutil.rmtree``
 directly.
 
-Two kinds of operations exist:
+Three kinds of operations exist:
   * path operations  — measure/delete a file or tree
-  * package operations — ask Android itself to clear an app's cache
-    (`pm clear --cache-only`), optionally after force-stopping it
+  * package operations — clear one app's cache while it keeps running
+    (`pm clear --cache-only`, or as the app's own uid on the root tier)
+  * database operations — VACUUM as the uid that owns the database
 """
 
 from __future__ import annotations
@@ -26,6 +27,54 @@ from .models import Capability
 
 class BackendError(RuntimeError):
     pass
+
+
+class BackendSkip(BackendError):
+    """Nothing went wrong, this entry just must not be touched.
+
+    Kept apart from ``BackendError`` because a running app or a database with
+    its own collation is not a failure, and a report full of "selhalo" for
+    things we deliberately left alone teaches the user to ignore real ones.
+    """
+
+
+#: First bytes of every SQLite file; the header fields used below are part of
+#: the documented, frozen file format (sqlite.org/fileformat2.html §1.3).
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_HEADER = 40
+
+#: Below this VACUUM rewrites a whole database to give back next to nothing.
+MIN_VACUUM_FREE = 64 * 1024
+
+#: One app's private corner of shared storage. Since Android 11 nobody else may
+#: open files there, and the owner reaches them past FUSE, where a lock that our
+#: sqlite3 took through FUSE would not even be visible to it.
+_APP_EXTERNAL = re.compile(r"/Android/(?:data|obb)/")
+
+
+def free_bytes(header: bytes) -> int | None:
+    """Bytes on a database's free list, or ``None`` when it is not a database.
+
+    Read from the file header, so nothing has to open the database: opening one
+    in WAL mode creates ``-wal``/``-shm`` files next to it, and a scan must not
+    leave files in other apps' data.
+    """
+    if len(header) < SQLITE_HEADER or not header.startswith(SQLITE_MAGIC):
+        return None
+    page = int.from_bytes(header[16:18], "big")
+    if page == 1:  # the format's spelling of 64 KiB, which does not fit
+        page = 65536
+    return page * int.from_bytes(header[36:40], "big")
+
+
+@dataclass(frozen=True)
+class Database:
+    """A SQLite file and what ``VACUUM`` would return from it."""
+
+    path: str
+    free: int
+    #: Czech reason why it must stay as it is; empty when it may be rewritten.
+    blocked: str = ""
 
 
 @dataclass
@@ -47,11 +96,9 @@ class PrivilegeBackend(ABC):
     #: package operations need a shell; path-only backends leave this False
     supports_packages: bool = False
 
-    #: The package the app itself runs as, so a package cleaner can leave it
-    #: alone. Clearing it means ``am force-stop`` on ourselves: the app dies
-    #: mid-clean, with no report and nothing written down. Measured on the
-    #: test device — `ActivityManager: Force stopping cz.zombie.bleachbitdroid
-    #: … from process:7806` roughly 50 s into a root clean, twice.
+    #: The package the app itself runs as. Package cleaners leave it alone (its
+    #: cache belongs to ``app_cache``) and its databases are opened by the app
+    #: itself, not through ``su``.
     own_package: str = ""
 
     #: Whether ``pm clear --cache-only`` actually returns on this device.
@@ -63,14 +110,13 @@ class PrivilegeBackend(ABC):
     supports_sqlite: bool = False
     #: Which capabilities' databases this backend may actually rebuild.
     #:
-    #: The bundled sqlite3 lives inside *our* app's filesDir (mode 0700) and
-    #: can only ever run as our own uid, and the device ships no system
-    #: sqlite3 (verified: nothing in /system/bin, /system/xbin or the runtime
-    #: apex). So even the root tier cannot VACUUM another app's database as
-    #: that app's uid — and doing it as root would leave root-owned journal
-    #: files in foreign app data, which is the exact failure this project
-    #: already paid for once (AGENTS.md §6/2). Those cleaners are therefore
-    #: not offered at all instead of being offered and failing.
+    #: A database may only be rewritten by the uid that owns it: as root the
+    #: journal would be root-owned and lock the app out of its own data
+    #: (AGENTS.md §6/2). The app itself can only be its own uid, so other apps'
+    #: databases are out of reach here; ``RootBackend`` adds them when it was
+    #: given a toolchain it can lend to the owner. Shared storage is removed
+    #: again by the shell tiers without the all-files grant: their shell could
+    #: list those databases, but sqlite3 would run as this app and fail on each.
     vacuum_capabilities: frozenset[Capability] = frozenset(
         {Capability.APP_DATA, Capability.SHARED_STORAGE}
     )
@@ -191,8 +237,14 @@ class PrivilegeBackend(ABC):
         return results
 
     # --- packages ------------------------------------------------------
-    def clear_app_cache(self, package: str, force_stop: bool = True) -> Stats:
-        """Clear one app's cache through Android, not by touching files."""
+    def clear_app_cache(self, package: str) -> Stats:
+        """Clear one app's cache; the app itself keeps running.
+
+        Every app has to cope with its cache vanishing, Android deletes it
+        whenever space runs low. Clearing used to ``am force-stop`` the package
+        first, which is what really hurts: no alarms and no messages until it is
+        opened again, accessibility services off, another keyboard.
+        """
         raise BackendError(f"backend {self.name!r} cannot clear app caches")
 
     def installed_packages(self) -> list[str]:
@@ -200,6 +252,39 @@ class PrivilegeBackend(ABC):
         raise BackendError(f"backend {self.name!r} cannot list packages")
 
     # --- databases -----------------------------------------------------
+    def list_databases(self, pattern: str) -> list[Database]:
+        """SQLite files matching ``pattern`` that VACUUM would make smaller.
+
+        The name proves nothing in either direction (``Thumbs.db`` is not a
+        database, ``message_store`` is), so the file header decides.
+        """
+        large = [
+            path for path, size in self.list_sized(pattern)
+            if size >= MIN_VACUUM_FREE and not _APP_EXTERNAL.search(path)
+        ]
+        found = []
+        for path, header in self._headers(large).items():
+            free = free_bytes(header)
+            if free is not None and free >= MIN_VACUUM_FREE:
+                found.append(Database(path, free))
+        return found
+
+    def _headers(self, paths: list[str]) -> dict[str, bytes]:
+        """First ``SQLITE_HEADER`` bytes of every readable file."""
+        out: dict[str, bytes] = {}
+        for path in paths:
+            try:
+                with open(path, "rb") as handle:
+                    out[path] = handle.read(SQLITE_HEADER)
+            except OSError:
+                continue
+        return out
+
+    def free_space(self, path: str) -> int:
+        """Bytes available on the filesystem holding ``path``."""
+        stats = os.statvfs(path)
+        return stats.f_bavail * stats.f_frsize
+
     def vacuum_db(self, path: str) -> Stats:
         """Rebuild a SQLite database so freed pages actually leave the file.
 
@@ -420,14 +505,12 @@ class _ShellMixin:
     #: Seconds a single ``pm clear`` may take before we call it hung.
     CLEAR_TIMEOUT_SEC = 8
 
-    def _clear_prefix(self) -> str:
-        """``timeout`` prefix for ``pm clear``, empty when the device has none."""
-        if getattr(self, "_timeout_prefix", None) is None:
+    def _bounded(self, seconds: int) -> str:
+        """``timeout`` prefix for one command, empty when the device has none."""
+        if getattr(self, "_has_timeout", None) is None:
             code, _, _ = self._run_raw("command -v timeout")
-            self._timeout_prefix = (
-                f"timeout -s KILL {self.CLEAR_TIMEOUT_SEC} " if code == 0 else ""
-            )
-        return self._timeout_prefix
+            self._has_timeout = code == 0
+        return f"timeout -s KILL {seconds} " if self._has_timeout else ""
 
     def _probe_package_clear(self) -> bool:
         """Does ``pm clear --cache-only`` come back at all?
@@ -442,7 +525,7 @@ class _ShellMixin:
         Probed with a package that cannot exist: on a healthy device that
         returns immediately, here it hangs, and either way no cache is touched.
         """
-        prefix = self._clear_prefix()
+        prefix = self._bounded(self.CLEAR_TIMEOUT_SEC)
         if not prefix:
             # No ``timeout`` to bound the probe with, so a probe could itself
             # hang forever. Keep the advertised behaviour instead of guessing.
@@ -631,6 +714,37 @@ class _ShellMixin:
         flush()
         return results
 
+    def _headers(self, paths: list[str]) -> dict[str, bytes]:
+        """Read all headers in one command per batch, one ``od`` per file.
+
+        ``od`` and not ``xxd``: toybox 0.8.6 ignores ``xxd -c`` together with
+        ``-p``, and ``od`` prints the same thing on the device and in the tests.
+        """
+        out: dict[str, bytes] = {}
+        for start in range(0, len(paths), self.DELETE_BATCH):
+            batch = paths[start:start + self.DELETE_BATCH]
+            args = " ".join(shell_quote(p) for p in batch)
+            _, text, _ = self._run_raw(
+                f"for f in {args}; do echo =; "
+                f'od -A n -t x1 -N {SQLITE_HEADER} "$f" 2>/dev/null; done'
+            )
+            # One "=" per file, in the order we asked for them.
+            for path, dump in zip(batch, text.split("=")[1:]):
+                try:
+                    out[path] = bytes.fromhex(dump)
+                except ValueError:
+                    continue
+        return out
+
+    def free_space(self, path: str) -> int:
+        code, out, _ = self._run_raw(f"stat -f -c '%a %S' -- {shell_quote(path)}")
+        try:
+            blocks, size = out.split()
+            # Multiplied here on purpose: Android's sh counts in 32 bits.
+            return int(blocks) * int(size) if code == 0 else 0
+        except ValueError:
+            return 0
+
     def count_leaves(self, path: str) -> Stats:
         """Count the files under ``path`` as the shell sees them.
 
@@ -639,13 +753,10 @@ class _ShellMixin:
         """
         return Stats(files=len(self.leaves(path)), bytes=0)
 
-    def clear_app_cache(self, package: str, force_stop: bool = True) -> Stats:
+    def clear_app_cache(self, package: str) -> Stats:
         pkg = _validate_package(package)
         if self.own_package and pkg == self.own_package:
-            raise BackendError(
-                f"refusing to clear the cache of {pkg}: that is this app, and "
-                "force-stopping it would kill the clean halfway through"
-            )
+            raise BackendError(f"{pkg} is this app, its cache belongs to app_cache")
         before = 0
         # uid 2000 cannot even traverse /data/data/<pkg> (verified on device:
         # `su 2000 -c du -sk /data/data/com.android.vending/cache` -> EACCES),
@@ -659,19 +770,12 @@ class _ShellMixin:
         except (BackendError, ValueError, IndexError):
             before = 0
 
-        if force_stop:
-            # Failure here is not fatal: the cache may still be clearable.
-            try:
-                self._shell(f"am force-stop {pkg}")
-            except BackendError:
-                pass
-
         # Bounded on purpose: on the test device (HyperOS, uid 2000) this call
         # never returns at all, so an unbounded clear would hang the tier for
         # the runner's full timeout *per package* — 411 installed packages at
         # 120 s each is 13 hours of doing nothing. A hang now surfaces as a
         # failure for that one package.
-        self._shell(f"{self._clear_prefix()}pm clear --cache-only {pkg}")
+        self._shell(f"{self._bounded(self.CLEAR_TIMEOUT_SEC)}pm clear --cache-only {pkg}")
         return Stats(files=0, bytes=before, size_known=known)
 
     def installed_packages(self) -> list[str]:
@@ -684,12 +788,33 @@ class _ShellMixin:
         return sorted(packages)
 
 
+#: Lists the tables whose rows VACUUM would renumber, as one query to run next.
+#:
+#: Without an INTEGER PRIMARY KEY *and* without any index, VACUUM hands out new
+#: rowids from 1 (measured with the bundled sqlite3: 501-1000 became 1-500). An
+#: app that stored such a number elsewhere would silently read the wrong row.
+#: Rows already numbered 1..n come out unchanged, so those tables are fine.
+_ROWID_PROBE = (
+    "SELECT coalesce(group_concat(printf("
+    "'SELECT 1 FROM (SELECT count(*) n, min(rowid) lo, max(rowid) hi FROM \"%w\") "
+    "WHERE n > 0 AND (lo <> 1 OR hi <> n)', name), ' UNION ALL '), 'SELECT 1 WHERE 0') "
+    "FROM pragma_table_list t "
+    "WHERE schema = 'main' AND type IN ('table', 'shadow') AND wr = 0 "
+    "AND name NOT LIKE 'sqlite%' "
+    "AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name)) "
+    "AND NOT EXISTS (SELECT 1 FROM pragma_table_info(t.name) WHERE pk > 0)"
+)
+
+#: sqlite3 messages meaning "only the app that owns this database can open it".
+_APP_ONLY = ("no such collation sequence", "no such module", "no such function", "unknown tokenizer")
+
+
 class _SqliteMixin:
     """Database operations backed by a callback injected from Kotlin.
 
-    The callback is ``(path) -> (code, stdout, stderr)`` and is expected to run
-    the bundled glibc ``sqlite3``. Keeping it injected means the Python core
-    stays testable without Android and knows nothing about the loader.
+    The callback is ``(path, statement) -> (code, stdout, stderr)`` and runs one
+    statement with the bundled glibc ``sqlite3``. Every decision stays here, in
+    code that can be tested without Android.
     """
 
     @property
@@ -708,25 +833,49 @@ class _SqliteMixin:
     def _vacuum_runner(self):
         raise NotImplementedError
 
+    def _run_sql(self, path: str, statement: str) -> tuple[int, str, str]:
+        return self._vacuum_runner()(path, statement)
+
+    def _sql(self, path: str, statement: str) -> str:
+        code, out, err = self._run_sql(path, statement)
+        if code == 0:
+            return out.strip()
+        reason = err.strip() or out.strip()
+        if any(text in reason for text in _APP_ONLY):
+            raise BackendSkip(f"databázi umí otevřít jen její aplikace ({reason})")
+        if "locked" in reason:
+            raise BackendSkip("databázi právě někdo používá")
+        raise BackendError(f"sqlite3 exit {code}: {reason}")
+
+    def _footprint(self, path: str) -> int:
+        """Size of a database including a write-ahead log left next to it."""
+        total = 0
+        for name in (path, path + "-wal"):
+            try:
+                total += self.size(name)
+            except (BackendError, OSError):
+                continue
+        return total
+
     def vacuum_db(self, path: str) -> Stats:
-        """Rebuild the database and report how much actually left the disk.
+        """Rebuild a database, unless that could hurt the app that owns it.
 
         Sizes are asked from ``self.size()``, not ``os.path.getsize``: on the
         ADB and root tiers this process cannot see the file at all, so a local
         stat would silently report 0.
         """
-        try:
-            before = self.size(path)
-        except (BackendError, OSError):
-            before = 0
-        code, out, err = self._vacuum_runner()(path)
-        if code != 0:
-            raise BackendError(f"sqlite3 exit {code}: {err.strip() or out.strip()}")
-        try:
-            after = self.size(path)
-        except (BackendError, OSError):
-            after = 0
-        return Stats(files=1, bytes=max(before - after, 0))
+        before = self._footprint(path)
+        # VACUUM writes a complete copy and then a journal of the original
+        # (sqlite.org/lang_vacuum.html: up to twice the size of the file).
+        if self.free_space(path) < 2 * before:
+            raise BackendSkip("na přestavbu databáze není dost volného místa")
+        verdict = self._sql(path, "PRAGMA quick_check(1);")
+        if verdict != "ok":
+            raise BackendError(f"databáze je poškozená: {verdict}")
+        if self._sql(path, self._sql(path, _ROWID_PROBE)):
+            raise BackendSkip("VACUUM by přečísloval řádky, na které se aplikace může odkazovat")
+        self._sql(path, "VACUUM;")
+        return Stats(files=1, bytes=max(before - self._footprint(path), 0))
 
 
 # ---------------------------------------------------------------------------
@@ -826,12 +975,14 @@ class AdbBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
         app_files_dir: str = "",
         vacuum_runner=None,
         own_package: str = "",
+        all_files: bool = True,
     ) -> None:
         self.own_package = own_package
+        if not all_files:
+            self.vacuum_capabilities -= {Capability.SHARED_STORAGE}
         self._runner = runner
         self._app_files_dir = os.path.realpath(app_files_dir) if app_files_dir else ""
         self._vacuum = vacuum_runner
-        self._timeout_prefix: str | None = None
         self._package_clear: bool | None = None
 
     @property
@@ -904,15 +1055,42 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
     The SQLite mixin is inherited here as well: without it the root tier
     advertised every database cleaner as "missing: sqlite3", even though the
     bundled sqlite3 runs just as well as it does on the non-root tier.
+
+    ``guest`` is ``(loader, rootfs)``: absolute device paths of the bundled
+    ``libelf_loader.so`` and of the extracted glibc rootfs. With it this tier
+    can also vacuum other apps' databases, see ``_run_sql``.
     """
 
     name = "root"
     capabilities = frozenset(Capability)
 
-    def __init__(self, runner=None, vacuum_runner=None, own_package: str = "") -> None:
+    #: Seconds for one SQL statement. Must stay under the runner's own limit
+    #: (120 s), otherwise a slow VACUUM costs the whole root shell.
+    SQL_TIMEOUT_SEC = 100
+
+    #: Printed instead of running sqlite3 when the owner has a live process.
+    RUNNING = "bb-owner-is-running"
+
+    def __init__(
+        self,
+        runner=None,
+        vacuum_runner=None,
+        own_package: str = "",
+        guest: tuple[str, str] | None = None,
+        android_data: str = "/data/data",
+        all_files: bool = True,
+    ) -> None:
         self.own_package = own_package
         self._runner = runner
         self._vacuum = vacuum_runner
+        self._guest = guest
+        if not all_files:
+            self.vacuum_capabilities -= {Capability.SHARED_STORAGE}
+        if guest is not None:
+            self.vacuum_capabilities |= {Capability.OTHER_APP_DATA}
+        self._private = re.compile(
+            rf"(?:{re.escape(android_data)}|/data/user(?:_de)?/\d+)/([^/]+)/"
+        )
         if runner is None and os.geteuid() != 0:
             raise BackendError("root backend requires euid 0 or a su runner")
 
@@ -920,6 +1098,104 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
         if self._vacuum is None:
             raise BackendError("no sqlite3 runner registered")
         return self._vacuum
+
+    # -- databases of other apps ----------------------------------------
+    def _is_foreign(self, path: str) -> bool:
+        """Whether ``path`` lies in the private storage of another app."""
+        match = self._private.match(path)
+        return match is not None and match.group(1) != self.own_package
+
+    def _owners(self, paths: list[str]) -> dict[str, int]:
+        """Owner uid of every path that still exists."""
+        if not paths:
+            return {}
+        args = " ".join(shell_quote(p) for p in paths)
+        # A vanished file makes stat exit non-zero but the rest is still valid.
+        _, out, _ = self._run_raw(f"stat -c '%u\t%n' -- {args} 2>/dev/null")
+        rows = (line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+        return {name: int(uid) for uid, name in rows if uid.isdigit()}
+
+    @staticmethod
+    def _owner_objection(uid: int | None) -> str:
+        """Why a database of this owner is off limits, or ``""``.
+
+        Only real app uids (10000-19999 within each Android user) qualify.
+        1001 is telephony, i.e. the user's messages; 1000 is the system; and a
+        root-owned file inside app data is a mistake to be reported, not
+        something to rewrite under yet another uid.
+        """
+        if uid is None:
+            return "vlastníka databáze se nepodařilo zjistit"
+        if 10000 <= uid % 100000 <= 19999:
+            return ""
+        return f"databáze patří systému, ne aplikaci (uid {uid})"
+
+    def list_databases(self, pattern: str) -> list[Database]:
+        found = super().list_databases(pattern)
+        foreign = {db.path for db in found if self._is_foreign(db.path)}
+        if not foreign:
+            return found
+        owners = self._owners(sorted(foreign))
+        _, out, _ = self._run_raw("ps -A -n -o UID")
+        running = {int(line) for line in out.split() if line.isdigit()}
+
+        def blocked(path: str) -> str:
+            if path not in foreign:
+                return ""
+            uid = owners.get(path)
+            return self._owner_objection(uid) or (
+                "aplikace právě běží" if uid in running else ""
+            )
+
+        return [Database(db.path, db.free, blocked(db.path)) for db in found]
+
+    def _run_sql(self, path: str, statement: str) -> tuple[int, str, str]:
+        """Run SQL as the uid that owns ``path``.
+
+        Our own files go through the app itself. For another app the bundled
+        sqlite3 has to become that app, and that uid cannot reach it by path:
+        the toolchain lives in our data directory, mode 0700. So root opens the
+        directory and hands it over as stdin; from there on it is reached as
+        ``/proc/self/fd/0``, and nothing becomes readable to anybody else.
+        (``su`` passes stdin on, and no other descriptor.)
+
+        ``runcon`` gives the process the app's SELinux categories. ``su <uid>``
+        alone leaves them out, and then so do the files it creates: measured,
+        ``app_data_file:s0`` instead of ``app_data_file:s0:c60,c257,...``. The
+        app may not write to such a file, so a journal left behind by a flat
+        battery would lock it out of its own database.
+
+        The app is never force-stopped for this - that would silence its alarms
+        and messages until the user opens it. A running one is simply skipped;
+        the check is repeated here because it may have started since the scan,
+        and it has to come before ``su`` gives that uid a process of ours.
+        """
+        if self._guest is None or not self._is_foreign(path):
+            return super()._run_sql(path, statement)
+
+        uid = self._owners([path]).get(path)
+        objection = self._owner_objection(uid)
+        if objection:
+            raise BackendSkip(objection)
+
+        loader, rootfs = self._guest
+        lent = "/proc/self/fd/0"
+        # SQLite's own candidates for the temporary copy (/tmp, the inherited
+        # TMPDIR of *our* app) are all closed to this uid; the directory of the
+        # database is the one place it can certainly write to.
+        inner = (
+            f"ELF_ROOTFS={lent} SQLITE_TMPDIR={shell_quote(os.path.dirname(path))} "
+            f'runcon "$(id -Z | cut -d: -f1-3):$(stat -c %C {shell_quote(path)} | cut -d: -f4-)" '
+            f"{self._bounded(self.SQL_TIMEOUT_SEC)}{shell_quote(loader)} --ownall "
+            f"{lent}/usr/bin/sqlite3 -batch -bail {shell_quote(path)} {shell_quote(statement)}"
+        )
+        code, out, err = self._run_raw(
+            f"if pgrep -u {uid} >/dev/null; then echo {self.RUNNING}; else "
+            f"su {uid} -c {shell_quote(inner)} < {shell_quote(rootfs)}; fi"
+        )
+        if out.strip() == self.RUNNING:
+            raise BackendSkip("aplikace právě běží")
+        return code, out, err
 
     # -- path ops -------------------------------------------------------
     def measure(self, path: str) -> Stats:
@@ -969,7 +1245,7 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
         except (IndexError, ValueError):
             return None
 
-    def clear_app_cache(self, package: str, force_stop: bool = True) -> Stats:
+    def clear_app_cache(self, package: str) -> Stats:
         """Clear one app's cache **as that app's own uid**.
 
         Why not just ``rm -rf`` as root: a file created by root inside an app's
@@ -984,10 +1260,7 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
         """
         pkg = _validate_package(package)
         if self.own_package and pkg == self.own_package:
-            raise BackendError(
-                f"refusing to clear the cache of {pkg}: that is this app, and "
-                "force-stopping it would kill the clean halfway through"
-            )
+            raise BackendError(f"{pkg} is this app, its cache belongs to app_cache")
         uid = self.package_uid(pkg)
         if uid is None:
             # A package with no data directory simply has no cache to clear —
@@ -1004,13 +1277,6 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
             before = int(out.split()[0]) * 1024 if out.strip() else 0
         except (BackendError, ValueError, IndexError):
             before = 0
-
-        if force_stop:
-            # Failing here is not fatal: an open cache file may still delete.
-            try:
-                self._shell(f"am force-stop {pkg}")
-            except BackendError:
-                pass
 
         # -mindepth 1 keeps the cache directory itself; -delete removes files
         # and empty directories bottom-up. Running through `su <uid>` is the
@@ -1059,6 +1325,8 @@ class RootBackend(_SqliteMixin, _ShellMixin, PrivilegeBackend):
 __all__ = [
     "AdbBackend",
     "BackendError",
+    "BackendSkip",
+    "Database",
     "NonRootBackend",
     "PrivilegeBackend",
     "RootBackend",
